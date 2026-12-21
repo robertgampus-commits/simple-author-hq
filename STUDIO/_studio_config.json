@@ -1,0 +1,11 @@
+{
+  "title": "[BUCHTITEL]",
+  "author": "[Autor/in]",
+  "profile": "unconfigured",
+  "series_mode": "fortlaufend",
+  "language": "de",
+  "normseite_chars": 1500,
+  "reading_wpm": 220,
+  "audio_wpm": 135,
+  "stage_wpm": 130
+}

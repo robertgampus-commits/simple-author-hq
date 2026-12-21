@@ -1,0 +1,20 @@
+# Secrets & Zugangsdaten
+**/Sicherheit/Secrets_Vault.md
+**/.env
+**/.env.local
+*.key
+*.pem
+*.pfx
+
+# Generierte Build- & Export-Artefakte (jederzeit per Skript neu baubar)
+STUDIO/index.html
+STUDIO/exports/
+
+# Abhängigkeiten, Caches & OS-Dateien
+**/node_modules/
+**/__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+desktop.ini
+*.raw

@@ -1,0 +1,42 @@
+{
+  "max_sentence_words": 35,
+  "repetition_window_words": 45,
+  "min_word_len_for_repetition": 6,
+  "filler_words": {
+    "de": [
+      "eigentlich", "irgendwie", "plötzlich", "natürlich", "buchstäblich",
+      "gewissermaßen", "sozusagen", "quasi", "ziemlich", "relativ",
+      "bekanntlich", "offensichtlich", "zweifellos", "wohlgemerkt"
+    ],
+    "en": [
+      "actually", "suddenly", "literally", "basically", "somehow",
+      "obviously", "clearly", "simply", "just", "really", "very", "quite"
+    ]
+  },
+  "ai_cliches": {
+    "de": [
+      "leises lächeln umspielte",
+      "atem anzuhalten",
+      "schauer lief",
+      "stille war ohrenbetäubend",
+      "in einer welt, in der",
+      "herz schlug bis zum hals",
+      "unsichtbares band",
+      "tanzten im licht",
+      "ein hauch von",
+      "mehr als nur ein"
+    ],
+    "en": [
+      "shiver ran down",
+      "deafening silence",
+      "held its breath",
+      "faint smile played",
+      "in a world where",
+      "tapestry of",
+      "testament to",
+      "more than just a",
+      "danced in the light",
+      "unspoken bond"
+    ]
+  }
+}
