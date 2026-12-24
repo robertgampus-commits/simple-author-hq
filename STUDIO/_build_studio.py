@@ -446,6 +446,13 @@ def collect_general_docs() -> tuple[list[dict], list[dict]]:
                     "data_uri": f"data:{mime};base64,{b64}",
                 })
 
+    # Optionaler Begleit-Ordner Projektskizzen/ (Essays, Abhandlungen, Moodboards) ohne Duplikate einbinden
+    psk_dir = PROJECT_ROOT / "Projektskizzen"
+    if psk_dir.exists():
+        for md_p in sorted(psk_dir.glob("*.md")):
+            rel_p = md_p.relative_to(PROJECT_ROOT).as_posix()
+            doc_targets.append((rel_p, f"Projektskizze: {md_p.stem.replace('_', ' ')}"))
+
     # Auch Plot-Architektur / Serien-Modus einbinden, falls vorhanden
     for extra in ("04_Manuskript/00_Plot_Architektur.md", "03_Bibel/Serien_Modus.md"):
         if (PROJECT_ROOT / extra).exists():
@@ -460,7 +467,111 @@ def collect_general_docs() -> tuple[list[dict], list[dict]]:
     return docs, scans
 
 
-def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list[dict], scans: list[dict], compendium_html: str) -> str:
+def _strip_md_inline(s: str) -> str:
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = re.sub(r"\*([^*]+)\*", r"\1", s)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    return s.strip()
+
+
+def collect_relationship_matrix() -> dict:
+    """Parst die erste Markdown-Tabelle aus Beziehungsmatrix.md (Entfernungs-Matrix Zeile -> Spalte)."""
+    for root_name in ("03_Bibel", "03_Wissensbasis", "03_Ensemble_Sets"):
+        rdir = PROJECT_ROOT / root_name
+        if not rdir.exists():
+            continue
+        candidates = sorted(rdir.rglob("Beziehungsmatrix.md"))
+        if not candidates:
+            continue
+        p = candidates[0]
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        headers: list[str] = []
+        rows: list[dict] = []
+        in_tbl = False
+        for line in raw.splitlines():
+            st = line.strip()
+            if st.startswith("|") and st.endswith("|"):
+                cells = [c.strip() for c in st.strip("|").split("|")]
+                if all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
+                    continue
+                if not in_tbl:
+                    headers = [_strip_md_inline(c) for c in cells[1:]]
+                    in_tbl = True
+                else:
+                    rows.append({
+                        "name": _strip_md_inline(cells[0]),
+                        "cells": [_strip_md_inline(c) for c in cells[1:]],
+                    })
+            elif in_tbl:
+                break
+        if headers and rows:
+            return {
+                "path": p.relative_to(PROJECT_ROOT).as_posix(),
+                "headers": headers,
+                "rows": rows,
+            }
+    return {"path": "", "headers": [], "rows": []}
+
+
+def collect_character_timeline() -> dict:
+    """Parst Zeitleiste_Figuren.md (Figur | Start | Ende | Typ | Ereignis) fuer den 4-Stufen-Zeitstrahl."""
+    for root_name in ("03_Bibel", "03_Wissensbasis", "03_Ensemble_Sets"):
+        rdir = PROJECT_ROOT / root_name
+        if not rdir.exists():
+            continue
+        candidates = sorted(rdir.rglob("Zeitleiste_Figuren.md"))
+        if not candidates:
+            continue
+        p = candidates[0]
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        events: list[dict] = []
+        figures: list[str] = []
+        births: dict[str, int] = {}
+        in_tbl = False
+        header_seen = False
+        for line in raw.splitlines():
+            st = line.strip()
+            if st.startswith("|") and st.endswith("|"):
+                cells = [c.strip() for c in st.strip("|").split("|")]
+                if all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
+                    continue
+                if not header_seen:
+                    header_seen = True
+                    in_tbl = True
+                    continue
+                if len(cells) >= 5:
+                    fig = _strip_md_inline(cells[0])
+                    start = cells[1].strip()
+                    end = cells[2].strip()
+                    etype = cells[3].strip().lower() or "epoche"
+                    text = _strip_md_inline(cells[4])
+                    if fig and start:
+                        if fig not in figures:
+                            figures.append(fig)
+                        if etype == "geburt":
+                            m_y = re.match(r"^(\d{3,4})", start)
+                            if m_y:
+                                births[fig] = int(m_y.group(1))
+                        events.append({
+                            "figure": fig,
+                            "start": start,
+                            "end": end,
+                            "type": etype,
+                            "text": text,
+                        })
+            elif in_tbl:
+                break
+        if events:
+            return {
+                "path": p.relative_to(PROJECT_ROOT).as_posix(),
+                "figures": figures,
+                "births": births,
+                "events": events,
+            }
+    return {"path": "", "figures": [], "births": {}, "events": []}
+
+
+def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list[dict], scans: list[dict], compendium_html: str, matrix_data: dict, char_timeline: dict) -> str:
     profile = str(cfg.get("profile", "unconfigured"))
     plabel = PROFILE_LABELS.get(profile, PROFILE_LABELS["unconfigured"])
     title = str(cfg.get("title", PROJECT_ROOT.name))
@@ -478,6 +589,8 @@ def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list
         "lore": lore_items,
         "docs": docs,
         "scans": scans,
+        "matrix": matrix_data,
+        "char_timeline": char_timeline,
     }
     json_payload = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
 
@@ -548,7 +661,44 @@ def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list
   pre {{ background: var(--panel-2); padding: 1rem; border-radius: 8px; overflow-x: auto; }}
   .muted {{ color: var(--muted); }}
   .toolbar {{ display: flex; gap: 0.6rem; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; }}
-  input[type="search"] {{ background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 0.45rem 0.8rem; border-radius: 8px; min-width: 220px; }}
+  input[type="search"], select {{ background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 0.45rem 0.8rem; border-radius: 8px; font-size: 0.86rem; }}
+  input[type="search"] {{ min-width: 220px; }}
+  .chip-bar {{ display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-bottom: 0.9rem; }}
+  .chip {{ background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); padding: 0.25rem 0.65rem; border-radius: 999px; cursor: pointer; font-size: 0.8rem; transition: all 0.12s; }}
+  .chip.on {{ background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }}
+  .chip-action {{ background: transparent; color: var(--accent); border: 1px dashed var(--border); padding: 0.22rem 0.55rem; border-radius: 999px; cursor: pointer; font-size: 0.78rem; }}
+  .matrix-wrap {{ overflow: auto; max-height: 74vh; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }}
+  .matrix-tbl {{ border-collapse: separate; border-spacing: 0; font-size: 0.82rem; width: max-content; min-width: 100%; }}
+  .matrix-tbl th, .matrix-tbl td {{ border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); padding: 0.5rem 0.65rem; vertical-align: top; min-width: 170px; max-width: 230px; }}
+  .matrix-tbl thead th {{ position: sticky; top: 0; z-index: 5; background: var(--panel-2); color: var(--accent); font-weight: 700; }}
+  .matrix-tbl th.row-head {{ position: sticky; left: 0; z-index: 4; background: var(--panel-2); color: var(--text); font-weight: 700; min-width: 155px; max-width: 180px; }}
+  .matrix-tbl thead th.corner {{ left: 0; z-index: 6; }}
+  .matrix-tbl td.diag {{ background: var(--panel-2); text-align: center; color: var(--muted); opacity: 0.55; }}
+  .matrix-tbl td.hl-cross, .matrix-tbl th.hl-cross {{ background: rgba(110, 168, 254, 0.13); }}
+  .matrix-tbl td.hl-cell {{ background: rgba(110, 168, 254, 0.28); outline: 1px solid var(--accent); }}
+  .zoom-bar {{ display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.9rem; background: var(--panel); border: 1px solid var(--border); padding: 0.65rem 0.9rem; border-radius: 10px; }}
+  .zoom-btn {{ background: var(--panel-2); color: var(--text); border: 1px solid var(--border); padding: 0.35rem 0.75rem; border-radius: 7px; cursor: pointer; font-size: 0.84rem; }}
+  .zoom-btn.active {{ background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }}
+  .tl-legend {{ display: flex; flex-wrap: wrap; gap: 0.7rem; font-size: 0.78rem; color: var(--muted); margin-left: auto; }}
+  .tl-dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; vertical-align: middle; }}
+  .tl-shell {{ background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }}
+  .tl-scroll {{ overflow-x: auto; position: relative; }}
+  .tl-grid {{ position: relative; min-width: 920px; }}
+  .tl-axis {{ display: flex; border-bottom: 1px solid var(--border); background: var(--panel-2); position: sticky; top: 0; z-index: 4; }}
+  .tl-label-col {{ width: 205px; min-width: 205px; padding: 0.55rem 0.8rem; font-size: 0.83rem; font-weight: 600; border-right: 1px solid var(--border); background: var(--panel-2); position: sticky; left: 0; z-index: 3; display: flex; flex-direction: column; justify-content: center; }}
+  .tl-age-badge {{ font-size: 0.73rem; color: var(--accent); font-weight: 500; }}
+  .tl-track-col {{ flex: 1; position: relative; min-height: 46px; }}
+  .tl-axis .tl-track-col {{ min-height: 34px; }}
+  .tl-row {{ display: flex; border-bottom: 1px solid var(--border); }}
+  .tl-row:last-child {{ border-bottom: none; }}
+  .tl-tick {{ position: absolute; top: 0; bottom: 0; border-left: 1px dashed var(--border); font-size: 0.74rem; color: var(--muted); padding: 6px 0 0 5px; pointer-events: none; }}
+  .tl-bar {{ position: absolute; top: 11px; height: 24px; border-radius: 6px; padding: 0 7px; font-size: 0.74rem; line-height: 24px; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; opacity: 0.92; box-shadow: 0 1px 3px rgba(0,0,0,0.3); }}
+  .tl-bar:hover {{ opacity: 1; outline: 2px solid #fff; z-index: 5; }}
+  .tl-marker {{ position: absolute; top: 15px; width: 15px; height: 15px; transform: translateX(-50%) rotate(45deg); border-radius: 3px; cursor: pointer; border: 2px solid var(--panel); box-shadow: 0 1px 4px rgba(0,0,0,0.45); z-index: 2; }}
+  .tl-marker:hover {{ transform: translateX(-50%) rotate(45deg) scale(1.28); z-index: 6; }}
+  .tl-crosshair {{ position: absolute; top: 0; bottom: 0; width: 1px; background: var(--accent); pointer-events: none; z-index: 7; display: none; }}
+  .tl-crosshair-tag {{ position: absolute; top: 4px; left: 6px; background: var(--accent); color: #fff; font-size: 0.72rem; font-weight: 700; padding: 2px 6px; border-radius: 5px; white-space: nowrap; }}
+  .tl-detail {{ margin-top: 0.9rem; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 0.9rem 1.1rem; font-size: 0.88rem; min-height: 68px; }}
 </style>
 </head>
 <body>
@@ -570,7 +720,9 @@ def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list
 
 <nav id="tabs">
   <button class="active" data-tab="corkboard">🗂️ Corkboard ({html.escape(plabel['unit'])})</button>
-  <button data-tab="timeline">⏱️ Timeline &amp; Faden</button>
+  <button data-tab="chartimeline">📊 Figuren-Zeitstrahl</button>
+  <button data-tab="matrix">🕸️ Beziehungsmatrix</button>
+  <button data-tab="timeline">⏱️ Kapitel-Faden</button>
   <button data-tab="lore">📚 {html.escape(plabel['lore'])}</button>
   <button data-tab="reader">📖 Lesemodus &amp; Stil-Lupe</button>
   <button data-tab="sketches">✏️ Skizzen, Stil &amp; Scans</button>
@@ -583,6 +735,14 @@ def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list
       <input type="search" id="unit-search" placeholder="Kapitel, Figur, Ort oder Beat filtern …" oninput="renderCorkboard()">
     </div>
     <div id="corkboard-grid" class="grid"></div>
+  </section>
+
+  <section id="tab-chartimeline" class="tab">
+    <div id="ct-root"></div>
+  </section>
+
+  <section id="tab-matrix" class="tab">
+    <div id="mx-root"></div>
   </section>
 
   <section id="tab-timeline" class="tab">
@@ -795,7 +955,382 @@ function renderDocs() {{
   }}
 }}
 
+/* ---------- BEZIEHUNGSMATRIX (Entfernungs-Tabelle Zeile -> Spalte) ---------- */
+let mxSelected = new Set((DATA.matrix && DATA.matrix.rows ? DATA.matrix.rows : []).map(r => r.name));
+function renderMatrix() {{
+  const root = document.getElementById('mx-root');
+  const mx = DATA.matrix || {{ headers: [], rows: [], path: '' }};
+  if (!mx.rows.length) {{
+    root.innerHTML = '<div class="reader"><p class="muted">Noch keine <code>Beziehungsmatrix.md</code> im Ordner <code>03_Bibel/</code> gefunden. Vorlage liegt unter <code>_PROFILE_VORLAGEN/01_roman/Beziehungsmatrix.md</code>.</p></div>';
+    return;
+  }}
+  const allNames = mx.rows.map(r => r.name);
+  const chips = `
+    <div class="chip-bar">
+      <strong style="font-size:0.84rem;margin-right:0.3rem;">Figuren:</strong>
+      <button class="chip-action" onclick="mxAll(true)">Alle</button>
+      <button class="chip-action" onclick="mxAll(false)">Keine</button>
+      ${{allNames.map((n, idx) => `<button class="chip ${{mxSelected.has(n) ? 'on' : ''}}" onclick="mxToggle(${{idx}})">${{esc(n)}}</button>`).join('')}}
+    </div>`;
+
+  const visibleIdx = [];
+  mx.rows.forEach((r, i) => {{ if (mxSelected.has(r.name)) visibleIdx.push(i); }});
+  if (!visibleIdx.length) {{
+    root.innerHTML = chips + '<div class="reader"><p class="muted">Wähle oben mindestens eine Figur aus.</p></div>';
+    return;
+  }}
+
+  const thead = `<tr><th class="row-head corner">Zeile → Spalte</th>${{visibleIdx.map(ci => `<th data-col="${{ci}}">${{esc(mx.headers[ci] || mx.rows[ci].name)}}</th>`).join('')}}</tr>`;
+  const tbody = visibleIdx.map(ri => {{
+    const row = mx.rows[ri];
+    const tds = visibleIdx.map(ci => {{
+      const val = (row.cells[ci] || '').trim();
+      const isDiag = (ri === ci) || val === '—';
+      return `<td class="${{isDiag ? 'diag' : ''}}" data-row="${{ri}}" data-col="${{ci}}">${{esc(val || '—')}}</td>`;
+    }}).join('');
+    return `<tr data-row="${{ri}}"><th class="row-head" data-row="${{ri}}">${{esc(row.name)}}</th>${{tds}}</tr>`;
+  }}).join('');
+
+  root.innerHTML = `
+    <div class="meta-line" style="margin-bottom:0.6rem;">Quelle: <code>${{esc(mx.path)}}</code> · Lesart: <strong>Zeile → Spalte</strong> (Pflege direkt in der .md-Datei oder im Chat)</div>
+    ${{chips}}
+    <div class="matrix-wrap"><table class="matrix-tbl" id="mx-table"><thead>${{thead}}</thead><tbody>${{tbody}}</tbody></table></div>`;
+
+  const tbl = document.getElementById('mx-table');
+  if (tbl) {{
+    tbl.addEventListener('mouseover', e => {{
+      const td = e.target.closest('td[data-row]');
+      tbl.querySelectorAll('.hl-cross,.hl-cell').forEach(el => el.classList.remove('hl-cross', 'hl-cell'));
+      if (!td) return;
+      const r = td.dataset.row, c = td.dataset.col;
+      tbl.querySelectorAll(`[data-row="${{r}}"], [data-col="${{c}}"]`).forEach(el => el.classList.add('hl-cross'));
+      td.classList.add('hl-cell');
+    }});
+    tbl.addEventListener('mouseleave', () => {{
+      tbl.querySelectorAll('.hl-cross,.hl-cell').forEach(el => el.classList.remove('hl-cross', 'hl-cell'));
+    }});
+  }}
+}}
+function mxToggle(idx) {{
+  const name = DATA.matrix.rows[idx].name;
+  if (mxSelected.has(name)) mxSelected.delete(name); else mxSelected.add(name);
+  renderMatrix();
+}}
+function mxAll(on) {{
+  mxSelected = new Set(on ? DATA.matrix.rows.map(r => r.name) : []);
+  renderMatrix();
+}}
+
+/* ---------- FIGUREN-ZEITSTRAHL (4-Stufen-Zoom: Uebersicht / Jahr / Monat / Tag) ---------- */
+const CT_COLORS = {{
+  geburt: '#40c057',
+  epoche: '#339af0',
+  verbannung: '#845ef7',
+  verbrechen: '#fa5252',
+  ermittlung: '#20c997',
+  wendepunkt: '#fab005',
+  tod: '#e64980'
+}};
+const CT_TYPE_LABELS = {{
+  geburt: 'Geburt', epoche: 'Epoche', verbannung: 'Verbannung',
+  verbrechen: 'Verbrechen', ermittlung: 'Ermittlung', wendepunkt: 'Wendepunkt', tod: 'Tod / Urteil'
+}};
+
+function parseIsoParts(s) {{
+  const m = String(s || '').trim().match(/^(\d{{3,4}})(?:-(\d{{2}}))?(?:-(\d{{2}}))?(?:\s+(\d{{2}}):(\d{{2}}))?/);
+  if (!m) return null;
+  const y = parseInt(m[1], 10);
+  const mo = m[2] ? parseInt(m[2], 10) : null;
+  const d = m[3] ? parseInt(m[3], 10) : null;
+  const h = m[4] ? parseInt(m[4], 10) : null;
+  const mi = m[5] ? parseInt(m[5], 10) : null;
+  return {{ y, mo, d, h, mi, raw: s }};
+}}
+
+function toDecimalYear(p, isEnd) {{
+  if (!p) return 0;
+  let mo = p.mo !== null ? p.mo - 1 : (isEnd ? 11 : 0);
+  let d = p.d !== null ? p.d - 1 : (isEnd ? 29 : 0);
+  let h = p.h !== null ? p.h : (isEnd ? 23 : 0);
+  let mi = p.mi !== null ? p.mi : (isEnd ? 59 : 0);
+  return p.y + (mo + (d + (h + mi / 60) / 24) / 30.44) / 12;
+}}
+
+const CT_DATA = DATA.char_timeline || {{ figures: [], births: {{}}, events: [], path: '' }};
+let ctSelected = new Set(CT_DATA.figures || []);
+let ctZoom = 'overview';
+let ctYear = 2026;
+let ctMonth = '2026-05';
+let ctDay = '2026-05-14';
+
+(function initCtDefaults() {{
+  const years = new Set(), months = new Set(), days = new Set(), timedDays = new Set();
+  (CT_DATA.events || []).forEach(ev => {{
+    const p = parseIsoParts(ev.start);
+    if (!p) return;
+    years.add(p.y);
+    if (p.mo !== null) months.add(`${{p.y}}-${{String(p.mo).padStart(2,'0')}}`);
+    if (p.d !== null) {{
+      const ds = `${{p.y}}-${{String(p.mo).padStart(2,'0')}}-${{String(p.d).padStart(2,'0')}}`;
+      days.add(ds);
+      if (p.h !== null) timedDays.add(ds);
+    }}
+  }});
+  const yArr = [...years].sort((a,b) => a - b);
+  if (yArr.length) ctYear = yArr[yArr.length - 1];
+  const mArr = [...months].sort();
+  if (mArr.length) ctMonth = mArr[0];
+  const dArr = [...(timedDays.size ? timedDays : days)].sort();
+  if (dArr.length) ctDay = dArr[0];
+}})();
+
+function ctToggleFig(idx) {{
+  const f = CT_DATA.figures[idx];
+  if (ctSelected.has(f)) ctSelected.delete(f); else ctSelected.add(f);
+  renderCharTimeline();
+}}
+function ctAllFigs(on) {{
+  ctSelected = new Set(on ? CT_DATA.figures : []);
+  renderCharTimeline();
+}}
+function ctSetZoom(z) {{
+  ctZoom = z;
+  renderCharTimeline();
+}}
+
+function renderCharTimeline() {{
+  const root = document.getElementById('ct-root');
+  if (!CT_DATA.events.length) {{
+    root.innerHTML = '<div class="reader"><p class="muted">Noch keine <code>Zeitleiste_Figuren.md</code> im Ordner <code>03_Bibel/</code> gefunden. Vorlage liegt unter <code>_PROFILE_VORLAGEN/01_roman/Zeitleiste_Figuren.md</code>.</p></div>';
+    return;
+  }}
+
+  const allYears = [...new Set(CT_DATA.events.map(e => parseIsoParts(e.start)?.y).filter(Boolean))].sort((a,b) => a - b);
+  const allMonths = [...new Set(CT_DATA.events.map(e => {{ const p = parseIsoParts(e.start); return p && p.mo ? `${{p.y}}-${{String(p.mo).padStart(2,'0')}}` : null; }}).filter(Boolean))].sort();
+  const allDays = [...new Set(CT_DATA.events.map(e => {{ const p = parseIsoParts(e.start); return p && p.d ? `${{p.y}}-${{String(p.mo).padStart(2,'0')}}-${{String(p.d).padStart(2,'0')}}` : null; }}).filter(Boolean))].sort();
+
+  const chips = `
+    <div class="chip-bar">
+      <strong style="font-size:0.84rem;margin-right:0.3rem;">Figuren:</strong>
+      <button class="chip-action" onclick="ctAllFigs(true)">Alle</button>
+      <button class="chip-action" onclick="ctAllFigs(false)">Keine</button>
+      ${{CT_DATA.figures.map((f, i) => `<button class="chip ${{ctSelected.has(f) ? 'on' : ''}}" onclick="ctToggleFig(${{i}})">${{esc(f)}}</button>`).join('')}}
+    </div>`;
+
+  let scopePicker = '';
+  if (ctZoom === 'year') {{
+    scopePicker = `<select onchange="ctYear=parseInt(this.value,10);renderCharTimeline();">
+      ${{allYears.map(y => `<option value="${{y}}" ${{y === ctYear ? 'selected' : ''}}>Jahr ${{y}}</option>`).join('')}}
+    </select>`;
+  }} else if (ctZoom === 'month') {{
+    scopePicker = `<select onchange="ctMonth=this.value;renderCharTimeline();">
+      ${{(allMonths.length ? allMonths : [`${{ctYear}}-05`]).map(m => `<option value="${{m}}" ${{m === ctMonth ? 'selected' : ''}}>Monat ${{m}}</option>`).join('')}}
+    </select>`;
+  }} else if (ctZoom === 'day') {{
+    scopePicker = `<select onchange="ctDay=this.value;renderCharTimeline();">
+      ${{(allDays.length ? allDays : [`${{ctYear}}-05-14`]).map(d => `<option value="${{d}}" ${{d === ctDay ? 'selected' : ''}}>Tag ${{d}}</option>`).join('')}}
+    </select>`;
+  }}
+
+  const legend = Object.keys(CT_COLORS).map(k => `<span><span class="tl-dot" style="background:${{CT_COLORS[k]}};"></span>${{CT_TYPE_LABELS[k]}}</span>`).join('');
+  const zoomBar = `
+    <div class="zoom-bar">
+      <strong style="font-size:0.84rem;">Zoom:</strong>
+      <button class="zoom-btn ${{ctZoom==='overview'?'active':''}}" onclick="ctSetZoom('overview')">🌍 Übersicht</button>
+      <button class="zoom-btn ${{ctZoom==='year'?'active':''}}" onclick="ctSetZoom('year')">📅 Jahr</button>
+      <button class="zoom-btn ${{ctZoom==='month'?'active':''}}" onclick="ctSetZoom('month')">🗓️ Monat</button>
+      <button class="zoom-btn ${{ctZoom==='day'?'active':''}}" onclick="ctSetZoom('day')">🕒 Tag (Stunden)</button>
+      ${{scopePicker}}
+      <div class="tl-legend">${{legend}}</div>
+    </div>`;
+
+  const visibleFigs = CT_DATA.figures.filter(f => ctSelected.has(f));
+  if (!visibleFigs.length) {{
+    root.innerHTML = chips + zoomBar + '<div class="reader"><p class="muted">Wähle oben mindestens eine Figur aus.</p></div>';
+    return;
+  }}
+
+  let minVal = 0, maxVal = 1, ticks = [], toPos = () => null, formatCursor = () => '', cursorYear = () => ctYear;
+
+  if (ctZoom === 'overview') {{
+    const ys = CT_DATA.events.flatMap(e => [parseIsoParts(e.start)?.y, parseIsoParts(e.end)?.y]).filter(Boolean);
+    minVal = Math.floor((Math.min(...ys) - 2) / 10) * 10;
+    maxVal = Math.ceil((Math.max(...ys) + 3) / 10) * 10;
+    const step = (maxVal - minVal) <= 40 ? 5 : 10;
+    for (let y = minVal; y <= maxVal; y += step) ticks.push({{ pct: ((y - minVal) / (maxVal - minVal)) * 100, label: String(y) }});
+    toPos = (ev) => {{
+      const s = toDecimalYear(parseIsoParts(ev.start), false);
+      const e = ev.end ? toDecimalYear(parseIsoParts(ev.end), true) : null;
+      return {{ sPct: ((s - minVal) / (maxVal - minVal)) * 100, ePct: e !== null ? ((e - minVal) / (maxVal - minVal)) * 100 : null }};
+    }};
+    formatCursor = (pct) => `Jahr ${{Math.round(minVal + (pct / 100) * (maxVal - minVal))}}`;
+    cursorYear = (pct) => minVal + (pct / 100) * (maxVal - minVal);
+  }} else if (ctZoom === 'year') {{
+    const mNames = ['Jan','Feb','Mär','Apr','Mai','Jun','Jul','Aug','Sep','Okt','Nov','Dez'];
+    minVal = ctYear; maxVal = ctYear + 1;
+    for (let m = 0; m < 12; m++) ticks.push({{ pct: (m / 12) * 100, label: mNames[m] + ' ' + ctYear }});
+    toPos = (ev) => {{
+      const ps = parseIsoParts(ev.start), pe = ev.end ? parseIsoParts(ev.end) : null;
+      if (!ps) return null;
+      const s = toDecimalYear(ps, false);
+      const e = pe ? toDecimalYear(pe, true) : null;
+      if (e !== null) {{
+        if (e < minVal || s > maxVal) return null;
+        return {{ sPct: Math.max(0, (s - minVal) * 100), ePct: Math.min(100, (e - minVal) * 100) }};
+      }}
+      if (ps.y !== ctYear) return null;
+      return {{ sPct: Math.max(0, Math.min(100, (s - minVal) * 100)), ePct: null }};
+    }};
+    formatCursor = (pct) => {{
+      const mi = Math.min(11, Math.floor((pct / 100) * 12));
+      const day = Math.max(1, Math.min(31, Math.round((((pct / 100) * 12) - mi) * 30) + 1));
+      return `${{day}}. ${{mNames[mi]}} ${{ctYear}}`;
+    }};
+    cursorYear = () => ctYear;
+  }} else if (ctZoom === 'month') {{
+    const [yy, mm] = ctMonth.split('-').map(x => parseInt(x, 10));
+    const daysInMonth = 31;
+    for (let d = 1; d <= daysInMonth; d += 2) ticks.push({{ pct: ((d - 1) / daysInMonth) * 100, label: `${{String(d).padStart(2,'0')}}.${{String(mm).padStart(2,'0')}}.` }});
+    const dayVal = (p, isEnd) => {{
+      if (p.y < yy || (p.y === yy && (p.mo || 1) < mm)) return 0;
+      if (p.y > yy || (p.y === yy && (p.mo || 12) > mm)) return daysInMonth + 1;
+      const dd = p.d !== null ? p.d - 1 : (isEnd ? daysInMonth : 0);
+      const hh = p.h !== null ? (p.h + (p.mi || 0) / 60) / 24 : (isEnd ? 1 : 0);
+      return dd + hh;
+    }};
+    toPos = (ev) => {{
+      const ps = parseIsoParts(ev.start), pe = ev.end ? parseIsoParts(ev.end) : null;
+      if (!ps || ps.mo === null) return null;
+      if (!pe && (ps.y !== yy || ps.mo !== mm)) return null;
+      const sv = dayVal(ps, false);
+      const evv = pe ? dayVal(pe, true) : null;
+      if (evv !== null) {{
+        if (evv <= 0 || sv >= daysInMonth) return null;
+        return {{ sPct: Math.max(0, (sv / daysInMonth) * 100), ePct: Math.min(100, (evv / daysInMonth) * 100) }};
+      }}
+      return {{ sPct: Math.max(0, Math.min(100, (sv / daysInMonth) * 100)), ePct: null }};
+    }};
+    formatCursor = (pct) => `Tag ${{Math.max(1, Math.min(31, Math.floor((pct / 100) * daysInMonth) + 1))}}.${{String(mm).padStart(2,'0')}}.${{yy}}`;
+    cursorYear = () => yy;
+  }} else {{
+    const [yy, mm, dd] = ctDay.split('-').map(x => parseInt(x, 10));
+    for (let h = 0; h <= 24; h += 2) ticks.push({{ pct: (h / 24) * 100, label: `${{String(h).padStart(2,'0')}}:00` }});
+    toPos = (ev) => {{
+      const ps = parseIsoParts(ev.start), pe = ev.end ? parseIsoParts(ev.end) : null;
+      if (!ps || ps.y !== yy || ps.mo !== mm || ps.d !== dd) return null;
+      const sh = ps.h !== null ? ps.h + (ps.mi || 0) / 60 : 12;
+      const eh = (pe && pe.y === yy && pe.mo === mm && pe.d === dd && pe.h !== null) ? (pe.h + (pe.mi || 0) / 60) : null;
+      return {{ sPct: (sh / 24) * 100, ePct: eh !== null ? (eh / 24) * 100 : null }};
+    }};
+    formatCursor = (pct) => {{
+      const totMin = Math.round((pct / 100) * 1440);
+      const hh = String(Math.floor(totMin / 60)).padStart(2, '0');
+      const mi = String(totMin % 60).padStart(2, '0');
+      return `${{ctDay}} · ${{hh}}:${{mi}} Uhr`;
+    }};
+    cursorYear = () => yy;
+  }}
+
+  const ticksHtml = ticks.map(t => `<div class="tl-tick" style="left:${{t.pct.toFixed(2)}}%;">${{esc(t.label)}}</div>`).join('');
+  const gridLinesHtml = ticks.map(t => `<div class="tl-tick" style="left:${{t.pct.toFixed(2)}}%;"></div>`).join('');
+
+  const rowsHtml = visibleFigs.map((fig, rIdx) => {{
+    const fEvents = CT_DATA.events.map((ev, idx) => ({{ ev, idx }})).filter(x => x.ev.figure === fig);
+    const itemsHtml = fEvents.map(({{ ev, idx }}) => {{
+      const pos = toPos(ev);
+      if (!pos) return '';
+      const col = CT_COLORS[ev.type] || '#6ea8fe';
+      if (pos.ePct !== null && (pos.ePct - pos.sPct) > 0.6) {{
+        const w = Math.max(1.2, pos.ePct - pos.sPct);
+        return `<div class="tl-bar" style="left:${{pos.sPct.toFixed(2)}}%;width:${{w.toFixed(2)}}%;background:${{col}};" data-ev="${{idx}}" title="${{esc(ev.start)}}–${{esc(ev.end)}}: ${{esc(ev.text)}}">${{esc(ev.text)}}</div>`;
+      }}
+      return `<div class="tl-marker" style="left:${{pos.sPct.toFixed(2)}}%;background:${{col}};" data-ev="${{idx}}" title="${{esc(ev.start)}}: ${{esc(ev.text)}}"></div>`;
+    }}).join('');
+    return `<div class="tl-row">
+      <div class="tl-label-col">
+        <span>${{esc(fig)}}</span>
+        <span class="tl-age-badge" data-age-fig="${{rIdx}}"></span>
+      </div>
+      <div class="tl-track-col">${{gridLinesHtml}}${{itemsHtml}}</div>
+    </div>`;
+  }}).join('');
+
+  root.innerHTML = `
+    <div class="meta-line" style="margin-bottom:0.6rem;">Quelle: <code>${{esc(CT_DATA.path)}}</code> · Bewege die Maus über den Zeitstrahl für Fadenkreuz &amp; Live-Alter aller Figuren.</div>
+    ${{chips}}
+    ${{zoomBar}}
+    <div class="tl-shell">
+      <div class="tl-scroll">
+        <div class="tl-grid" id="ct-grid">
+          <div class="tl-axis">
+            <div class="tl-label-col">Figur / Alter</div>
+            <div class="tl-track-col" id="ct-axis-track">${{ticksHtml}}</div>
+          </div>
+          ${{rowsHtml}}
+          <div class="tl-crosshair" id="ct-crosshair"><span class="tl-crosshair-tag" id="ct-crosshair-tag"></span></div>
+        </div>
+      </div>
+    </div>
+    <div class="tl-detail" id="ct-detail"><span class="muted">Klicke oder fahre über einen Balken / eine Marke, um alle Details anzuzeigen.</span></div>`;
+
+  const grid = document.getElementById('ct-grid');
+  const axisTrack = document.getElementById('ct-axis-track');
+  const cross = document.getElementById('ct-crosshair');
+  const crossTag = document.getElementById('ct-crosshair-tag');
+  const detail = document.getElementById('ct-detail');
+
+  function showEv(idx) {{
+    const ev = CT_DATA.events[idx];
+    if (!ev) return;
+    const p = parseIsoParts(ev.start);
+    const by = CT_DATA.births[ev.figure];
+    const ageStr = (by && p) ? ` · Alter: <strong>${{p.y - by}} J.</strong>` : '';
+    const col = CT_COLORS[ev.type] || '#6ea8fe';
+    detail.innerHTML = `
+      <div><span class="tl-dot" style="background:${{col}};"></span><strong>${{esc(ev.figure)}}</strong>${{ageStr}}
+      · <span class="code">${{esc(ev.start)}}${{ev.end ? ' → ' + esc(ev.end) : ''}}</span>
+      <span class="pill" style="margin-left:0.4rem;background:${{col}}22;color:${{col}};">${{CT_TYPE_LABELS[ev.type] || esc(ev.type)}}</span></div>
+      <div style="margin-top:0.35rem;">${{esc(ev.text)}}</div>`;
+  }}
+
+  if (grid && axisTrack) {{
+    grid.addEventListener('mousemove', e => {{
+      const rect = axisTrack.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      if (x < 0 || x > rect.width) {{
+        cross.style.display = 'none';
+        return;
+      }}
+      const pct = (x / rect.width) * 100;
+      cross.style.display = 'block';
+      cross.style.left = (205 + x) + 'px';
+      crossTag.textContent = formatCursor(pct);
+      const cy = Math.floor(cursorYear(pct));
+      visibleFigs.forEach((fig, rIdx) => {{
+        const el = grid.querySelector(`[data-age-fig="${{rIdx}}"]`);
+        if (!el) return;
+        const by = CT_DATA.births[fig];
+        if (!by) {{ el.textContent = ''; return; }}
+        const age = cy - by;
+        el.textContent = age >= 0 ? `Alter: ${{age}} J.` : `noch nicht geb.`;
+      }});
+      const hit = e.target.closest('[data-ev]');
+      if (hit) showEv(parseInt(hit.dataset.ev, 10));
+    }});
+    grid.addEventListener('click', e => {{
+      const hit = e.target.closest('[data-ev]');
+      if (hit) showEv(parseInt(hit.dataset.ev, 10));
+    }});
+    grid.addEventListener('mouseleave', () => {{
+      cross.style.display = 'none';
+      grid.querySelectorAll('[data-age-fig]').forEach(el => el.textContent = '');
+    }});
+  }}
+}}
+
 renderCorkboard();
+renderCharTimeline();
+renderMatrix();
 renderTimeline();
 renderLoreList();
 selectReaderUnit(0);
@@ -829,8 +1364,10 @@ def main() -> None:
 
     comp_path = PROJECT_ROOT / "KOMPENDIUM.md"
     comp_html = md_to_html(comp_path.read_text(encoding="utf-8", errors="replace")) if comp_path.exists() else "<p>KOMPENDIUM.md nicht gefunden.</p>"
+    matrix_data = collect_relationship_matrix()
+    char_timeline = collect_character_timeline()
 
-    html_out = render_html(cfg, units, lore_items, docs, scans, comp_html)
+    html_out = render_html(cfg, units, lore_items, docs, scans, comp_html, matrix_data, char_timeline)
     OUTPUT_FILE.write_text(html_out, encoding="utf-8")
     print(f"[STUDIO] Aktualisiert: {OUTPUT_FILE.relative_to(PROJECT_ROOT)} ({len(units)} Einheiten, {len(lore_items)} Register-Eintraege)")
 
