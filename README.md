@@ -20,7 +20,7 @@ Writers today are stuck between two flawed worlds:
 2. **5-Track Onboarding with Zero Foreign Ballast:** Whether you write a **Novel**, a **Series/Anthology**, a **Non-Fiction Book**, a **Screenplay / Stage Play / Audio Drama** (`.fountain`), or a **Hybrid** project — onboarding sets up *only* the folders and rules your format needs. A non-fiction author never sees character sheets; a playwright gets ensemble casting and real playing-time metrics.
 3. **Unbreakable Canon & Fact Discipline:** Two-part lore files (*Core* + *Timestamped Chronicle*), `POV` / `Tense` / `In-Story Time` headers, alias-aware casting warnings, non-fiction footnote verification, and a mandatory **`kanon-sync` / `fakten-sync`** checkpoint at the end of every chapter.
 4. **Zero-Dependency Studio & Publisher Export (`STUDIO/`):** Pure Python 3 standard library (**no `pip install`, no server**):
-   - Builds an offline **`STUDIO/index.html`** (Corkboard, **4-Level Zoom Character Timeline** from decades down to hour-by-hour alibi checks with live age crosshair, **Directed Relationship Matrix**, In-Story Chapter Thread, Bible/Sources/Ensemble, Book Reading Mode, Sketch Gallery, Craft Compendium).
+   - Builds an offline **`STUDIO/index.html`** (Corkboard, **4-Level Zoom Character Timeline** from decades down to hour-by-hour alibi checks with live age crosshair, **Directed Relationship Matrix**, **Chapter Outline Thread**, **Split-Screen Voice & Dialogue Auditor** with timestamp/hash sync guard & TTS JSON export, **Author Time Machine** with red/green word diffs in Reading Mode, Bible/Sources/Ensemble, Sketch Gallery, Craft Compendium).
    - Runs a **0-token Style Loupe** (filler words, word-repetition radius, sentence-length radar, and **AI-cliché detector**).
    - Exports finished manuscripts directly to **publisher-standard `.docx`**, clean HTML, Markdown, or `.fountain`, plus 1-click ZIP snapshots.
 
@@ -55,6 +55,7 @@ Authors rarely *only* write a single manuscript — there is research, publisher
 | **🎭 Casting, Aliase & Zeitstrahl** | Geladen werden pro Kapitel/Szene nur gecastete Figuren, Orte oder Quellen. Ein 0-Token-Wächter erkennt Spitznamen (`aliases:`), prüft `POV` / `Tempus` und baut aus `story_time:` automatisch eine **In-Story-Timeline**. |
 | **🛡️ Kanon- & Fakten-Sync** | Zweigeteilte Bibel-Blätter (*Fester Kern* + *Chronik ab Kap./Ep. X*) bzw. Fußnoten-Prüfung (`[^quelle]`) im Sachbuch + feste Abschluss-Haltestelle am Kapitelende. |
 | **📊 Figuren-Zeitstrahl & 🕸️ Matrix (`STUDIO/`)** | **4-Stufen-Zoom-Zeitstrahl** (`Übersicht` / `Jahr` / `Monat` / `Tag` für Stunden-Alibis) mit Figuren-Filter & Fadenkreuz-Altersanzeige sowie eine filterbare **Beziehungsmatrix (`Zeile → Spalte`)** – direkt aus simplen Markdown-Tabellen (`Zeitleiste_Figuren.md`, `Beziehungsmatrix.md`). |
+| **🎙️ Stimmen & Dialoge + 🕰️ Zeitreise (`STUDIO/`)** | Geteilter **Voice- & Dialog-Auditor** (Figuren-Filter, Stimm-Metrik Ø Wörter/Aussage, Kontext-Sprung in den Romantext, Zeitstempel-/Hash-Sync-Wächter & **TTS-Hörbuch-JSON-Export**) + **Autoren-Zeitreise** (automatische Tages-Snapshots in `Archiv/Zeitreise/` inkl. **Rot/Grün-Diff** direkt im Lesemodus). |
 | **🔍 0-Token-Stil-Lupe (`STUDIO/`)** | Deterministischer Scanner (wie in klassischer Autorensoftware) markiert Füllwörter, Wortdopplungen im Nahbereich, Bandwurmsätze (> 35 Wörter) und typische **KI-Floskeln** – bevor ein einziger Lektorats-Token fließt. |
 | **📄 Verlags-`.docx` & `.fountain`** | `STUDIO/_export_manuskript.py` exportiert fertige Texte ohne `pip install` als echtes **Word-Normmanuskript (`.docx`)**, Lese-HTML, Markdown oder `.fountain`-Skript inkl. Normseiten- & Lese-/Spielzeit-Berechnung. |
 | **🖨️ Papier-Brücke & Ohren-Test** | Schnelle Handskizzen (Karten, Tatorte, Bühnen-Laufwege, Sachbuch-Matrix) per 1-Klick-Scanner (`scan`) einlesen; Dialoge per Vorlese-Tipp (*Ohren-Test*) auf echten Rhythmus prüfen. |
@@ -102,5 +103,5 @@ MEIN_BUCH/
 
 ## 📜 Changelog & License
 
-- **Changelog:** [CHANGELOG.md](CHANGELOG.md) (current: v1.0.0)
+- **Changelog:** [CHANGELOG.md](CHANGELOG.md) (current: v1.2.0)
 - **License:** [MIT License](LICENSE) – free to use, adapt, and publish your books without attribution requirements.

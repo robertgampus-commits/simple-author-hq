@@ -16,6 +16,8 @@ Sicherheit: Ignoriert strikt Sicherheit/, Secrets_Vault.md, .env, Archiv/, _PROF
 
 from __future__ import annotations
 import base64
+import difflib
+import hashlib
 import html
 import json
 import re
@@ -88,7 +90,7 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
     return meta, body
 
 
-def md_to_html(md: str) -> str:
+def md_to_html(md: str, number_paras: bool = False) -> str:
     """Schlanker, sicherer Markdown-zu-HTML-Konverter (Stdlib only)."""
     lines = md.splitlines()
     out: list[str] = []
@@ -96,6 +98,7 @@ def md_to_html(md: str) -> str:
     in_ul = False
     in_ol = False
     in_table = False
+    para_idx = 0
 
     def close_lists() -> None:
         nonlocal in_ul, in_ol, in_table
@@ -188,7 +191,11 @@ def md_to_html(md: str) -> str:
             out.append(f"<li>{inline(item)}</li>")
         else:
             close_lists()
-            out.append(f"<p>{inline(stripped)}</p>")
+            para_idx += 1
+            if number_paras:
+                out.append(f"<p data-para='{para_idx}'>{inline(stripped)}</p>")
+            else:
+                out.append(f"<p>{inline(stripped)}</p>")
 
     close_lists()
     if in_code:
@@ -292,6 +299,171 @@ def collect_lore() -> tuple[list[dict], set[str]]:
     return items, defined_sources
 
 
+def collect_unit_dialogs(sub: Path, raw_text: str, text_p: Path | None, code: str, known_names: list[str]) -> dict:
+    """Liest 02_dialoge.json (B1) inkl. Zeitstempel-/Hash-Sync-Waechter oder nutzt Heuristik-Fallback."""
+    if not text_p or not text_p.exists():
+        return {"status": "empty", "text_mtime": "", "dialog_mtime": "", "speakers": {}, "entries": []}
+
+    full_raw = text_p.read_text(encoding="utf-8", errors="replace")
+    text_hash = hashlib.sha1(full_raw.encode("utf-8")).hexdigest()[:12]
+    text_mtime_ts = text_p.stat().st_mtime
+    text_mtime_str = datetime.fromtimestamp(text_mtime_ts).strftime("%Y-%m-%d %H:%M:%S")
+
+    dlg_p = sub / "02_dialoge.json"
+    if dlg_p.exists():
+        try:
+            d = json.loads(dlg_p.read_text(encoding="utf-8"))
+        except Exception:
+            d = {}
+        dlg_mtime_ts = dlg_p.stat().st_mtime
+        dlg_mtime_str = str(d.get("dialog_updated_at") or datetime.fromtimestamp(dlg_mtime_ts).strftime("%Y-%m-%d %H:%M:%S"))
+        saved_hash = str(d.get("source_hash") or "")
+        is_synced = (saved_hash == text_hash) if saved_hash else (dlg_mtime_ts >= text_mtime_ts)
+        entries = []
+        for i, e in enumerate(d.get("entries", []), 1):
+            txt = str(e.get("text") or "").strip()
+            if not txt:
+                continue
+            entries.append({
+                "id": str(e.get("id") or f"{code}-{i:02d}"),
+                "speaker": str(e.get("speaker") or "Unbekannt"),
+                "kind": str(e.get("kind") or "dialog").lower(),
+                "para": int(e.get("para") or 0),
+                "text": txt,
+                "direction": str(e.get("direction") or ""),
+            })
+        return {
+            "status": "synced" if is_synced else "stale",
+            "text_mtime": text_mtime_str,
+            "dialog_mtime": dlg_mtime_str,
+            "source_updated_at": str(d.get("source_updated_at") or ""),
+            "speakers": d.get("speakers", {}) if isinstance(d.get("speakers"), dict) else {},
+            "entries": entries,
+        }
+
+    # Heuristik-Fallback fuer Roh-Entwuerfe ohne 02_dialoge.json
+    clean = re.sub(r"^#+\s+.*$", "", raw_text, flags=re.MULTILINE).strip()
+    if not clean or (clean.startswith("*(") and clean.endswith(")*") and len(clean) < 300):
+        return {"status": "empty", "text_mtime": text_mtime_str, "dialog_mtime": "", "speakers": {}, "entries": []}
+
+    entries = []
+    para_idx = 0
+    for block in re.split(r"\r?\n\s*\r?\n", raw_text):
+        st = block.strip()
+        if not st or st.startswith("#"):
+            continue
+        para_idx += 1
+        quotes = re.findall(r"[„»\"]([^“«\"]+)[“«\"]", st)
+        if not quotes:
+            continue
+        guessed = "Unbekannt (Entwurf)"
+        for nm in known_names:
+            if len(nm) >= 3 and re.search(rf"\b{re.escape(nm)}\b", st):
+                guessed = nm
+                break
+        joined = " ".join(q.strip() for q in quotes if q.strip())
+        if joined:
+            entries.append({
+                "id": f"{code}-H{len(entries) + 1:02d}",
+                "speaker": guessed,
+                "kind": "dialog",
+                "para": para_idx,
+                "text": joined,
+                "direction": "Heuristik (ungeprüft)",
+            })
+    return {
+        "status": "heuristic" if entries else "empty",
+        "text_mtime": text_mtime_str,
+        "dialog_mtime": "",
+        "speakers": {},
+        "entries": entries,
+    }
+
+
+def build_word_diff_html(old_text: str, new_text: str) -> str:
+    """Erzeugt einen lesbaren Rot/Gruen-Wort-Diff (alt -> neu) mit Python difflib."""
+    def _clean_body(t: str) -> str:
+        _, b = parse_frontmatter(t)
+        return b.strip()
+
+    old_b = _clean_body(old_text)
+    new_b = _clean_body(new_text)
+    old_toks = re.findall(r"\S+|\s+", old_b)
+    new_toks = re.findall(r"\S+|\s+", new_b)
+    sm = difflib.SequenceMatcher(None, old_toks, new_toks, autojunk=False)
+    parts: list[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            parts.append(html.escape("".join(old_toks[i1:i2])))
+        elif tag == "delete":
+            seg = "".join(old_toks[i1:i2])
+            parts.append(f"<del class='diff-del'>{html.escape(seg)}</del>")
+        elif tag == "insert":
+            seg = "".join(new_toks[j1:j2])
+            parts.append(f"<ins class='diff-ins'>{html.escape(seg)}</ins>")
+        elif tag == "replace":
+            seg_o = "".join(old_toks[i1:i2])
+            seg_n = "".join(new_toks[j1:j2])
+            parts.append(f"<del class='diff-del'>{html.escape(seg_o)}</del><ins class='diff-ins'>{html.escape(seg_n)}</ins>")
+    joined = "".join(parts)
+    # Absaetze als <p> gliedern
+    paras = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", joined) if p.strip()]
+    return "\n".join(f"<p>{p.replace(chr(10), '<br>')}</p>" for p in paras)
+
+
+def collect_unit_history(sub: Path, text_p: Path | None, words: int) -> dict:
+    """Sichert automatisch 1 Tages-Snapshot pro Bearbeitungstag in Archiv/Zeitreise/<Kapitel>/ und liefert max. 10 fruehere Fassungen inkl. Diff."""
+    zr_dir = PROJECT_ROOT / "Archiv" / "Zeitreise" / sub.name
+    if not text_p or not text_p.exists() or words <= 0:
+        return {"dir": zr_dir.relative_to(PROJECT_ROOT).as_posix(), "total": 0, "snapshots": []}
+
+    cur_raw = text_p.read_text(encoding="utf-8", errors="replace")
+    cur_hash = hashlib.sha1(cur_raw.strip().encode("utf-8")).hexdigest()[:12]
+    cur_mtime = datetime.fromtimestamp(text_p.stat().st_mtime)
+    cur_date_str = cur_mtime.strftime("%Y-%m-%d")
+
+    zr_dir.mkdir(parents=True, exist_ok=True)
+    existing_files = sorted(zr_dir.glob("*.md"))
+    existing_hashes = {
+        hashlib.sha1(p.read_text(encoding="utf-8", errors="replace").strip().encode("utf-8")).hexdigest()[:12]
+        for p in existing_files
+    }
+    # Automatischer Tages-Snapshot nur bei echtem neuem Inhalt (1x pro Datum der Textdatei)
+    if cur_hash not in existing_hashes:
+        daily_snap = zr_dir / f"{cur_date_str}_text.md"
+        daily_snap.write_text(cur_raw, encoding="utf-8")
+        existing_files = sorted(zr_dir.glob("*.md"))
+
+    # Nur echte fruehere Fassungen (Hash != aktuell) fuer die Zeitreise-Ansicht sammeln, neueste zuerst, max. 10
+    older_snaps: list[dict] = []
+    for p in reversed(existing_files):
+        raw_s = p.read_text(encoding="utf-8", errors="replace")
+        h_s = hashlib.sha1(raw_s.strip().encode("utf-8")).hexdigest()[:12]
+        if h_s == cur_hash:
+            continue
+        _, body_s = parse_frontmatter(raw_s)
+        w_s = len(re.findall(r"\b[\wäöüÄÖÜß-]+\b", re.sub(r"^#+\s+.*$", "", body_s, flags=re.MULTILINE)))
+        m_dt = re.match(r"^(\d{4}-\d{2}-\d{2})(?:[_-](.+))?$", p.stem)
+        date_lbl = m_dt.group(1) if m_dt else datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d")
+        note_lbl = (m_dt.group(2) or "Tagesstand").replace("_", " ") if m_dt else p.stem
+        older_snaps.append({
+            "filename": p.name,
+            "date": date_lbl,
+            "label": note_lbl,
+            "words": w_s,
+            "delta_words": words - w_s,
+            "html": md_to_html(body_s),
+            "diff_html": build_word_diff_html(raw_s, cur_raw),
+            "raw_text": raw_s,
+        })
+
+    return {
+        "dir": zr_dir.relative_to(PROJECT_ROOT).as_posix(),
+        "total": len(older_snaps),
+        "snapshots": older_snaps[:10],
+    }
+
+
 def collect_units(cfg: dict, rules: dict, lore_items: list[dict], defined_sources: set[str]) -> list[dict]:
     units: list[dict] = []
     lang = str(cfg.get("language", "de"))
@@ -393,14 +565,25 @@ def collect_units(cfg: dict, rules: dict, lore_items: list[dict], defined_source
             if status_key == "sync_offen":
                 warnings.append("Text vorhanden, aber Kanon-/Fakten-Sync am Kapitelende steht noch aus.")
 
+            # 4. Stimmen- & Dialog-Sync (B1: 02_dialoge.json + Zeitstempel-/Hash-Waechter)
+            known_char_names = [e["name"].split()[0] for e in castable_entities if e["name"]]
+            unit_code = str(meta.get("chapter") or sub.name.split("_")[0])
+            dialog_info = collect_unit_dialogs(sub, raw_text, text_p, unit_code, known_char_names)
+            if dialog_info["status"] == "stale":
+                warnings.append(
+                    f"Dialog-Sync veraltet: text.md ({dialog_info['text_mtime']}) ist neuer als 02_dialoge.json ({dialog_info['dialog_mtime']})."
+                )
+
             if is_fountain:
                 prose_html = f"<pre class='fountain-view'>{html.escape(raw_text)}</pre>"
             else:
-                prose_html = md_to_html(raw_text) if words > 0 else "<p class='muted'><em>Noch kein ausformulierter Text vorhanden.</em></p>"
+                prose_html = md_to_html(raw_text, number_paras=True) if words > 0 else "<p class='muted'><em>Noch kein ausformulierter Text vorhanden.</em></p>"
+
+            history_info = collect_unit_history(sub, text_p, words)
 
             units.append({
                 "folder": sub.name,
-                "code": str(meta.get("chapter") or sub.name.split("_")[0]),
+                "code": unit_code,
                 "title": str(meta.get("title") or sub.name),
                 "status": status_key,
                 "pov": str(meta.get("pov") or meta.get("kernthese") or meta.get("set") or ""),
@@ -412,6 +595,8 @@ def collect_units(cfg: dict, rules: dict, lore_items: list[dict], defined_source
                 "minutes": minutes,
                 "warnings": warnings,
                 "style": style_info,
+                "dialogs": dialog_info,
+                "history": history_info,
                 "konzept_html": md_to_html(konzept_body),
                 "beats_html": md_to_html(beats_body),
                 "prose_html": prose_html,
@@ -453,10 +638,17 @@ def collect_general_docs() -> tuple[list[dict], list[dict]]:
             rel_p = md_p.relative_to(PROJECT_ROOT).as_posix()
             doc_targets.append((rel_p, f"Projektskizze: {md_p.stem.replace('_', ' ')}"))
 
-    # Auch Plot-Architektur / Serien-Modus einbinden, falls vorhanden
-    for extra in ("04_Manuskript/00_Plot_Architektur.md", "03_Bibel/Serien_Modus.md"):
+    # Auch Plot-Architektur / Kapitelliste / Serien-Modus einbinden, falls vorhanden
+    for extra in (
+        "04_Manuskript/00_Plot_Architektur.md",
+        "03_Bibel/Serien_Modus.md",
+    ):
         if (PROJECT_ROOT / extra).exists():
             doc_targets.append((extra, Path(extra).stem.replace("_", " ")))
+    mdir_ol = PROJECT_ROOT / "04_Manuskript"
+    if mdir_ol.exists():
+        for ol_p in sorted(mdir_ol.glob("01_Kapitelliste*.md")):
+            doc_targets.append((ol_p.relative_to(PROJECT_ROOT).as_posix(), ol_p.stem.replace("_", " ")))
 
     for rel, label in doc_targets:
         p = PROJECT_ROOT / rel
@@ -468,9 +660,10 @@ def collect_general_docs() -> tuple[list[dict], list[dict]]:
 
 
 def _strip_md_inline(s: str) -> str:
+    s = re.sub(r"`([^`]+)`", r"\1", s)
     s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
     s = re.sub(r"\*([^*]+)\*", r"\1", s)
-    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"\*+", "", s)
     return s.strip()
 
 
@@ -571,7 +764,79 @@ def collect_character_timeline() -> dict:
     return {"path": "", "figures": [], "births": {}, "events": []}
 
 
-def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list[dict], scans: list[dict], compendium_html: str, matrix_data: dict, char_timeline: dict) -> str:
+def collect_chapter_outline() -> dict:
+    """Parst 04_Manuskript/01_Kapitelliste*.md (Teile + K01..K36) fuer den Kapitel-Faden."""
+    mdir = PROJECT_ROOT / "04_Manuskript"
+    if not mdir.exists():
+        return {"path": "", "parts": [], "chapters": []}
+    candidates = sorted(mdir.glob("01_Kapitelliste*.md"))
+    if not candidates:
+        return {"path": "", "parts": [], "chapters": []}
+    p = candidates[0]
+    raw = p.read_text(encoding="utf-8", errors="replace")
+
+    parts: list[dict] = []
+    chapters: list[dict] = []
+    cur_part_id = ""
+    cur_part_title = ""
+    cur_ch: dict | None = None
+
+    for line in raw.splitlines():
+        st = line.strip()
+        if st.startswith("## "):
+            if cur_ch:
+                chapters.append(cur_ch)
+                cur_ch = None
+            ptitle = _strip_md_inline(st[3:])
+            pid = f"part-{len(parts) + 1}"
+            cur_part_id = pid
+            cur_part_title = ptitle
+            parts.append({"id": pid, "title": ptitle, "tone": ""})
+            continue
+        if parts and not cur_ch and st.startswith("*") and st.endswith("*") and len(st) > 2:
+            if not parts[-1]["tone"]:
+                parts[-1]["tone"] = _strip_md_inline(st)
+            continue
+        if st.startswith("### "):
+            if cur_ch:
+                chapters.append(cur_ch)
+            heading = _strip_md_inline(st[4:])
+            m_code = re.match(r"^(K\d+[a-zA-Z]?)\s*[–—-]\s*(.+)$", heading)
+            code = m_code.group(1) if m_code else f"K{len(chapters) + 1:02d}"
+            title = m_code.group(2).strip() if m_code else heading
+            cur_ch = {
+                "code": code,
+                "title": title,
+                "part_id": cur_part_id,
+                "part_title": cur_part_title,
+                "location_date": "",
+                "figures": "",
+                "summary": "",
+            }
+            continue
+        if cur_ch and st.startswith("- "):
+            item = st[2:].strip()
+            m_loc = re.match(r"^\*\*Ort\s*/\s*Datum:\*\*\s*(.+)$", item)
+            m_fig = re.match(r"^\*\*Figuren:\*\*\s*(.+)$", item)
+            m_act = re.match(r"^\*\*Handlung:\*\*\s*(.+)$", item)
+            if m_loc:
+                cur_ch["location_date"] = _strip_md_inline(m_loc.group(1))
+            elif m_fig:
+                cur_ch["figures"] = _strip_md_inline(m_fig.group(1))
+            elif m_act:
+                cur_ch["summary"] = _strip_md_inline(m_act.group(1))
+
+    if cur_ch:
+        chapters.append(cur_ch)
+
+    return {
+        "path": p.relative_to(PROJECT_ROOT).as_posix(),
+        "parts": parts,
+        "chapters": chapters,
+    }
+
+
+def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list[dict], scans: list[dict], compendium_html: str, matrix_data: dict, char_timeline: dict, chapter_outline: dict) -> str:
     profile = str(cfg.get("profile", "unconfigured"))
     plabel = PROFILE_LABELS.get(profile, PROFILE_LABELS["unconfigured"])
     title = str(cfg.get("title", PROJECT_ROOT.name))
@@ -591,6 +856,7 @@ def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list
         "scans": scans,
         "matrix": matrix_data,
         "char_timeline": char_timeline,
+        "chapter_outline": chapter_outline,
     }
     json_payload = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
 
@@ -617,8 +883,8 @@ def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list
   .badge {{ background: var(--panel-2); border: 1px solid var(--border); padding: 0.2rem 0.6rem; border-radius: 999px; font-size: 0.8rem; color: var(--accent); font-weight: 600; }}
   .stats {{ display: flex; gap: 1rem; font-size: 0.85rem; color: var(--muted); flex-wrap: wrap; align-items: center; }}
   .stats strong {{ color: var(--text); }}
-  nav {{ display: flex; gap: 0.4rem; padding: 0.75rem 1.5rem; background: var(--panel); border-bottom: 1px solid var(--border); overflow-x: auto; }}
-  nav button, .btn {{ background: var(--panel-2); color: var(--text); border: 1px solid var(--border); padding: 0.45rem 0.9rem; border-radius: 8px; cursor: pointer; font-size: 0.88rem; white-space: nowrap; }}
+  nav {{ display: flex; flex-wrap: wrap; gap: 0.4rem; padding: 0.65rem 1.5rem; background: var(--panel); border-bottom: 1px solid var(--border); }}
+  nav button, .btn {{ background: var(--panel-2); color: var(--text); border: 1px solid var(--border); padding: 0.4rem 0.78rem; border-radius: 8px; cursor: pointer; font-size: 0.85rem; white-space: nowrap; }}
   nav button.active {{ background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }}
   main {{ max-width: 1280px; margin: 0 auto; padding: 1.5rem; }}
   .tab {{ display: none; }}
@@ -662,7 +928,7 @@ def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list
   .muted {{ color: var(--muted); }}
   .toolbar {{ display: flex; gap: 0.6rem; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; }}
   input[type="search"], select {{ background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 0.45rem 0.8rem; border-radius: 8px; font-size: 0.86rem; }}
-  input[type="search"] {{ min-width: 220px; }}
+  input[type="search"] {{ min-width: 280px; }}
   .chip-bar {{ display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-bottom: 0.9rem; }}
   .chip {{ background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); padding: 0.25rem 0.65rem; border-radius: 999px; cursor: pointer; font-size: 0.8rem; transition: all 0.12s; }}
   .chip.on {{ background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }}
@@ -699,6 +965,33 @@ def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list
   .tl-crosshair {{ position: absolute; top: 0; bottom: 0; width: 1px; background: var(--accent); pointer-events: none; z-index: 7; display: none; }}
   .tl-crosshair-tag {{ position: absolute; top: 4px; left: 6px; background: var(--accent); color: #fff; font-size: 0.72rem; font-weight: 700; padding: 2px 6px; border-radius: 5px; white-space: nowrap; }}
   .tl-detail {{ margin-top: 0.9rem; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 0.9rem 1.1rem; font-size: 0.88rem; min-height: 68px; }}
+  .voice-split {{ display: grid; grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.15fr); gap: 1.15rem; align-items: stretch; }}
+  @media (max-width: 960px) {{ .voice-split {{ grid-template-columns: 1fr; }} }}
+  .voice-pane {{ background: var(--panel); border: 1px solid var(--border); border-radius: 12px; display: flex; flex-direction: column; height: 68vh; min-height: 420px; overflow: hidden; }}
+  .voice-pane-head {{ padding: 0.75rem 1rem; background: var(--panel-2); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; flex-wrap: wrap; }}
+  .voice-pane-body {{ padding: 0.9rem 1rem; overflow-y: auto; flex: 1; }}
+  .voice-item {{ border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; padding: 0.65rem 0.8rem; margin-bottom: 0.6rem; cursor: pointer; background: var(--panel-2); transition: background 0.12s, border-color 0.12s; }}
+  .voice-item:hover {{ background: rgba(110, 168, 254, 0.10); }}
+  .voice-item.active {{ background: rgba(110, 168, 254, 0.20); border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }}
+  .voice-item.interjection {{ opacity: 0.46; border-style: dashed; }}
+  .voice-item.interjection:hover {{ opacity: 0.78; }}
+  .voice-item-head {{ display: flex; justify-content: space-between; align-items: center; gap: 0.4rem; font-size: 0.78rem; margin-bottom: 0.25rem; flex-wrap: wrap; }}
+  .voice-speaker {{ font-weight: 700; }}
+  .voice-dir {{ font-size: 0.76rem; color: var(--muted); font-style: italic; margin-top: 0.25rem; }}
+  .voice-metrics {{ display: flex; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 0.85rem; }}
+  .voice-metric-card {{ background: var(--panel); border: 1px solid var(--border); border-radius: 9px; padding: 0.45rem 0.75rem; font-size: 0.8rem; display: flex; align-items: center; gap: 0.55rem; }}
+  .voice-sync-bar {{ display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; font-size: 0.8rem; }}
+  .voice-sync-pill {{ padding: 0.22rem 0.6rem; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); }}
+  .voice-sync-pill.synced {{ border-color: var(--ok); color: var(--ok); }}
+  .voice-sync-pill.stale {{ border-color: var(--orange); color: var(--orange); font-weight: 600; }}
+  .voice-sync-pill.heuristic {{ border-color: var(--warn); color: var(--warn); }}
+  .voice-para-hl {{ background: rgba(110, 168, 254, 0.22); border-left: 3px solid var(--accent); padding: 0.45rem 0.75rem; border-radius: 6px; transition: background 0.25s; }}
+  .zr-box {{ background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 0.9rem 1rem; margin-top: 0.75rem; }}
+  .zr-view {{ background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 1rem 1.25rem; max-height: 52vh; overflow-y: auto; margin-top: 0.7rem; }}
+  del.diff-del {{ background: rgba(250, 82, 82, 0.22); color: #ff8787; text-decoration: line-through; padding: 0.05rem 0.2rem; border-radius: 3px; }}
+  ins.diff-ins {{ background: rgba(64, 192, 87, 0.22); color: #69db7c; text-decoration: none; padding: 0.05rem 0.2rem; border-radius: 3px; }}
+  body.light del.diff-del {{ background: rgba(250, 82, 82, 0.16); color: #c92a2a; }}
+  body.light ins.diff-ins {{ background: rgba(64, 192, 87, 0.18); color: #2b8a3e; }}
 </style>
 </head>
 <body>
@@ -723,6 +1016,7 @@ def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list
   <button data-tab="chartimeline">📊 Figuren-Zeitstrahl</button>
   <button data-tab="matrix">🕸️ Beziehungsmatrix</button>
   <button data-tab="timeline">⏱️ Kapitel-Faden</button>
+  <button data-tab="voices">🎙️ Stimmen &amp; Dialoge</button>
   <button data-tab="lore">📚 {html.escape(plabel['lore'])}</button>
   <button data-tab="reader">📖 Lesemodus &amp; Stil-Lupe</button>
   <button data-tab="sketches">✏️ Skizzen, Stil &amp; Scans</button>
@@ -747,6 +1041,10 @@ def render_html(cfg: dict, units: list[dict], lore_items: list[dict], docs: list
 
   <section id="tab-timeline" class="tab">
     <div class="reader" id="timeline-list"></div>
+  </section>
+
+  <section id="tab-voices" class="tab">
+    <div id="voices-root"></div>
   </section>
 
   <section id="tab-lore" class="tab">
@@ -848,8 +1146,95 @@ function renderCorkboard() {{
   grid.innerHTML = cards.join('') || '<p class="muted">Keine Treffer für diesen Filter.</p>';
 }}
 
+let tlSelectedPart = 'all';
 function renderTimeline() {{
   const box = document.getElementById('timeline-list');
+  const ol = DATA.chapter_outline || {{ path: '', parts: [], chapters: [] }};
+  if (ol.chapters && ol.chapters.length) {{
+    const qInput = document.getElementById('tl-search');
+    const q = (qInput ? qInput.value : '').toLowerCase().trim();
+    const unitByCode = {{}};
+    DATA.units.forEach((u, idx) => {{ unitByCode[String(u.code || '').toUpperCase()] = {{ u, idx }}; }});
+
+    const filtered = ol.chapters.filter(ch => {{
+      if (tlSelectedPart !== 'all' && ch.part_id !== tlSelectedPart) return false;
+      if (!q) return true;
+      const hay = (ch.code + ' ' + ch.title + ' ' + ch.location_date + ' ' + ch.figures + ' ' + ch.summary + ' ' + ch.part_title).toLowerCase();
+      return hay.includes(q);
+    }});
+
+    const partChips = `
+      <div class="chip-bar" style="margin-top:0.5rem;">
+        <button class="chip ${{tlSelectedPart === 'all' ? 'on' : ''}}" onclick="tlSelectedPart='all';renderTimeline();">Alle Teile (${{ol.chapters.length}})</button>
+        ${{ol.parts.map(pt => {{
+          const shortLbl = pt.title.split('–')[0].trim();
+          const cnt = ol.chapters.filter(c => c.part_id === pt.id).length;
+          return `<button class="chip ${{tlSelectedPart === pt.id ? 'on' : ''}}" onclick="tlSelectedPart='${{pt.id}}';renderTimeline();">${{esc(shortLbl)}} (${{cnt}})</button>`;
+        }}).join('')}}
+      </div>`;
+
+    let groupsHtml = '';
+    const seenParts = [];
+    filtered.forEach(ch => {{
+      if (!seenParts.includes(ch.part_id)) seenParts.push(ch.part_id);
+    }});
+
+    seenParts.forEach(pid => {{
+      const pObj = ol.parts.find(x => x.id === pid) || {{ title: '', tone: '' }};
+      const chs = filtered.filter(c => c.part_id === pid);
+      groupsHtml += `
+        <div style="margin:1.5rem 0 0.8rem 0;padding-bottom:0.35rem;border-bottom:1px solid var(--border);">
+          <h3 style="margin:0;color:var(--accent);">${{esc(pObj.title)}}</h3>
+          ${{pObj.tone ? `<div class="meta-line" style="font-style:italic;margin-top:0.15rem;">${{esc(pObj.tone)}}</div>` : ''}}
+        </div>`;
+      groupsHtml += chs.map(ch => {{
+        const match = unitByCode[String(ch.code || '').toUpperCase()];
+        const statusKey = match ? match.u.status : 'geplant';
+        const statusLbl = match ? (STATUS_LABELS[statusKey] || esc(statusKey)) : '⚪ Vorläufig geplant';
+        const openLink = match
+          ? `<div class="meta-line" style="margin-top:0.3rem;"><a href="#" onclick="openUnitInReader(${{match.idx}});return false;" style="color:var(--accent);">📖 Im Lesemodus öffnen (${{match.u.words}} Wörter) →</a></div>`
+          : '';
+        return `
+          <div class="timeline-item">
+            <div>
+              <span class="code">${{esc(ch.code)}}</span> <strong>${{esc(ch.title)}}</strong>
+              <span class="pill st-${{esc(statusKey)}}" style="margin-left:0.4rem;">${{statusLbl}}</span>
+            </div>
+            ${{ch.location_date ? `<div class="meta-line">📍 ${{esc(ch.location_date)}}</div>` : ''}}
+            ${{ch.figures ? `<div class="meta-line">🎭 ${{esc(ch.figures)}}</div>` : ''}}
+            ${{ch.summary ? `<div style="margin-top:0.3rem;font-size:0.9rem;">${{esc(ch.summary)}}</div>` : ''}}
+            ${{openLink}}
+          </div>`;
+      }}).join('');
+    }});
+
+    if (!groupsHtml) {{
+      groupsHtml = '<p class="muted">Keine Kapitel für diesen Filter gefunden.</p>';
+    }}
+
+    const refUnit = unitByCode['K00'];
+    const refBanner = refUnit
+      ? `<div class="meta-line" style="margin-bottom:0.6rem;">Stil-Referenz vorhanden: <span class="code">K00</span> ${{esc(refUnit.u.title)}} (<a href="#" onclick="openUnitInReader(${{refUnit.idx}});return false;" style="color:var(--accent);">im Lesemodus öffnen →</a>)</div>`
+      : '';
+
+    const keepFocus = document.activeElement && document.activeElement.id === 'tl-search';
+    const selStart = keepFocus ? qInput.selectionStart : null;
+    box.innerHTML = `
+      <h2 style="margin-top:0;">⏱️ Kapitel-Faden – Vorläufige 36-Kapitel-Liste</h2>
+      <div class="meta-line" style="margin-bottom:0.6rem;">Quelle: <code>${{esc(ol.path)}}</code> · <strong>${{filtered.length}}</strong> von ${{ol.chapters.length}} Kapiteln sichtbar</div>
+      ${{refBanner}}
+      <div class="toolbar" style="margin-bottom:0.4rem;">
+        <input type="search" id="tl-search" value="${{esc(qInput ? qInput.value : '')}}" placeholder="Kapitel, Figur, Ort oder Stichwort filtern …" oninput="renderTimeline()">
+      </div>
+      ${{partChips}}
+      ${{groupsHtml}}`;
+    if (keepFocus) {{
+      const ni = document.getElementById('tl-search');
+      if (ni) {{ ni.focus(); if (selStart !== null) ni.setSelectionRange(selStart, selStart); }}
+    }}
+    return;
+  }}
+
   if (!DATA.units.length) {{
     box.innerHTML = '<p class="muted">Sobald Kapitel oder Szenen angelegt sind, erscheint hier automatisch dein chronologischer Zeitstrahl bzw. Thesen-Faden.</p>';
     return;
@@ -890,8 +1275,41 @@ function renderLoreList() {{
 }}
 
 let activeUnitIdx = 0;
+let zrSnapIdx = 0;
+let zrMode = 'diff'; // diff | raw
+
+function renderZeitreiseView() {{
+  const box = document.getElementById('zr-content');
+  if (!box) return;
+  const u = DATA.units[activeUnitIdx];
+  const snaps = (u && u.history && u.history.snapshots) ? u.history.snapshots : [];
+  if (!snaps.length) return;
+  if (zrSnapIdx >= snaps.length) zrSnapIdx = 0;
+  const s = snaps[zrSnapIdx];
+  const deltaStr = s.delta_words >= 0 ? `+${{s.delta_words}}` : `${{s.delta_words}}`;
+  const legend = zrMode === 'diff'
+    ? `<div class="meta-line" style="margin-bottom:0.5rem;">Vergleich: <strong>${{esc(s.date)}} (${{esc(s.label)}})</strong> → <strong>Heute (${{u.words}} W., Delta ${{deltaStr}} W.)</strong> · <del class="diff-del">gestrichen</del> <ins class="diff-ins">neu hinzugekommen</ins></div>`
+    : `<div class="meta-line" style="margin-bottom:0.5rem;">Historische Fassung vom <strong>${{esc(s.date)}}</strong> (<code>${{esc(s.filename)}}</code> · ${{s.words}} Wörter)</div>`;
+  box.innerHTML = legend + `<div class="zr-view prose-view">${{zrMode === 'diff' ? s.diff_html : s.html}}</div>`;
+}}
+
+function copyZeitreiseSnap(btn) {{
+  const u = DATA.units[activeUnitIdx];
+  const snaps = (u && u.history && u.history.snapshots) ? u.history.snapshots : [];
+  const s = snaps[zrSnapIdx];
+  if (!s) return;
+  navigator.clipboard.writeText(s.raw_text || '').then(() => {{
+    const old = btn.textContent;
+    btn.textContent = '✅ Kopiert!';
+    setTimeout(() => {{ btn.textContent = old; }}, 1500);
+  }}).catch(() => {{
+    alert('Kopieren nicht möglich – Datei liegt direkt in ' + (u.history.dir || 'Archiv/Zeitreise'));
+  }});
+}}
+
 function selectReaderUnit(idx) {{
   activeUnitIdx = idx;
+  zrSnapIdx = 0;
   const listEl = document.getElementById('reader-list');
   const detailEl = document.getElementById('reader-detail');
   if (!DATA.units.length) {{
@@ -905,12 +1323,34 @@ function selectReaderUnit(idx) {{
     </button>`).join('');
   const u = DATA.units[activeUnitIdx];
   const st = u.style;
+  const hist = u.history || {{ dir: '', total: 0, snapshots: [] }};
+  const snaps = hist.snapshots || [];
+  const zrBlock = snaps.length ? `
+    <details id="zr-details" style="margin-bottom:1.2rem;">
+      <summary style="cursor:pointer;color:var(--accent);font-weight:600;">🕰️ Zeitreise (${{hist.total}} frühere Fassung${{hist.total === 1 ? '' : 'en'}} &amp; Rot/Grün-Diff aufklappen)</summary>
+      <div class="zr-box">
+        <div class="toolbar" style="margin-bottom:0.4rem;">
+          <select id="zr-select" onchange="zrSnapIdx=parseInt(this.value,10);renderZeitreiseView();">
+            ${{snaps.map((s, i) => {{
+              const dStr = s.delta_words >= 0 ? `+${{s.delta_words}}` : `${{s.delta_words}}`;
+              return `<option value="${{i}}">${{esc(s.date)}} · ${{esc(s.label)}} (${{s.words}} W. · ${{dStr}} W. bis heute)</option>`;
+            }}).join('')}}
+          </select>
+          <button class="zoom-btn ${{zrMode==='diff'?'active':''}}" id="zr-btn-diff" onclick="zrMode='diff';document.getElementById('zr-btn-diff').classList.add('active');document.getElementById('zr-btn-raw').classList.remove('active');renderZeitreiseView();">🔀 Rot/Grün-Diff</button>
+          <button class="zoom-btn ${{zrMode==='raw'?'active':''}}" id="zr-btn-raw" onclick="zrMode='raw';document.getElementById('zr-btn-raw').classList.add('active');document.getElementById('zr-btn-diff').classList.remove('active');renderZeitreiseView();">📄 Alte Fassung pur</button>
+          <button class="btn" style="margin-left:auto;" onclick="copyZeitreiseSnap(this)">📋 Alte Fassung kopieren</button>
+        </div>
+        <div class="meta-line" style="margin-bottom:0.5rem;">Archiv: <code>${{esc(hist.dir)}}</code> · Komplett zurücksetzen im Chat: <code>rollback ${{esc(u.code)}} auf YYYY-MM-DD</code></div>
+        <div id="zr-content"></div>
+      </div>
+    </details>` : `<div class="meta-line" style="margin-bottom:1rem;">🕰️ Zeitreise: Noch keine frühere Fassung in <code>${{esc(hist.dir || 'Archiv/Zeitreise')}}</code> (wird automatisch bei der nächsten Textänderung gesichert).</div>`;
+
   detailEl.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:1rem;">
       <div><span class="code">${{esc(u.code)}}</span> <strong style="font-size:1.2rem;">${{esc(u.title)}}</strong></div>
       <span class="pill st-${{esc(u.status)}}">${{STATUS_LABELS[u.status] || esc(u.status)}}</span>
     </div>
-    <details style="margin-bottom:1.2rem;">
+    <details style="margin-bottom:0.8rem;">
       <summary style="cursor:pointer;color:var(--accent);font-weight:600;">🔍 0-Token-Stil-Lupe, Beats &amp; Kanon-Status aufklappen</summary>
       <div style="margin-top:0.8rem;">
         <div class="loupe-grid">
@@ -924,7 +1364,9 @@ function selectReaderUnit(idx) {{
         ${{u.sync_html ? `<div class="loupe-box" style="margin-top:0.6rem;"><h4>🛡️ Kanon- / Fakten-Sync</h4>${{u.sync_html}}</div>` : ''}}
       </div>
     </details>
+    ${{zrBlock}}
     <div class="prose-view">${{u.prose_html}}</div>`;
+  if (snaps.length) renderZeitreiseView();
 }}
 
 let activeDocIdx = 0;
@@ -944,11 +1386,14 @@ function renderDocs() {{
   }}
   const scansBox = document.getElementById('scans-section');
   if (DATA.scans.length) {{
-    scansBox.innerHTML = `<h3 style="margin-top:2rem;">🖨️ Eingescannte Papier-Skizzen &amp; Visuelle Anker (${{DATA.scans.length}})</h3>
+    scansBox.innerHTML = `<h3 style="margin-top:2rem;">🖨️ Landkarten, Papier-Skizzen &amp; Visuelle Anker (${{DATA.scans.length}})</h3>
       <div class="scan-grid">${{DATA.scans.map(s => `
         <div class="scan-card">
-          <img src="${{s.data_uri}}" alt="${{esc(s.name)}}">
-          <div class="meta-line" style="margin-top:0.45rem;"><code>${{esc(s.path)}}</code></div>
+          <a href="${{esc(s.href || s.data_uri)}}" target="_blank" title="In voller Größe öffnen">
+            <img src="${{s.data_uri}}" alt="${{esc(s.name)}}" loading="lazy">
+          </a>
+          <div style="margin-top:0.5rem;font-weight:600;font-size:0.86rem;">${{esc(s.name)}}</div>
+          <div class="meta-line"><code>${{esc(s.path)}}</code></div>
         </div>`).join('')}}</div>`;
   }} else {{
     scansBox.innerHTML = '';
@@ -961,7 +1406,7 @@ function renderMatrix() {{
   const root = document.getElementById('mx-root');
   const mx = DATA.matrix || {{ headers: [], rows: [], path: '' }};
   if (!mx.rows.length) {{
-    root.innerHTML = '<div class="reader"><p class="muted">Noch keine <code>Beziehungsmatrix.md</code> im Ordner <code>03_Bibel/</code> gefunden. Vorlage liegt unter <code>_PROFILE_VORLAGEN/01_roman/Beziehungsmatrix.md</code>.</p></div>';
+    root.innerHTML = '<div class="reader"><p class="muted">Noch keine <code>Beziehungsmatrix.md</code> im Ordner <code>03_Bibel/</code> gefunden.</p></div>';
     return;
   }}
   const allNames = mx.rows.map(r => r.name);
@@ -985,8 +1430,8 @@ function renderMatrix() {{
     const row = mx.rows[ri];
     const tds = visibleIdx.map(ci => {{
       const val = (row.cells[ci] || '').trim();
-      const isDiag = (ri === ci) || val === '—';
-      return `<td class="${{isDiag ? 'diag' : ''}}" data-row="${{ri}}" data-col="${{ci}}">${{esc(val || '—')}}</td>`;
+      const isDiag = (ri === ci) || val === '—' || val === '·';
+      return `<td class="${{isDiag ? 'diag' : ''}}" data-row="${{ri}}" data-col="${{ci}}">${{esc(val || '·')}}</td>`;
     }}).join('');
     return `<tr data-row="${{ri}}"><th class="row-head" data-row="${{ri}}">${{esc(row.name)}}</th>${{tds}}</tr>`;
   }}).join('');
@@ -1058,11 +1503,13 @@ function toDecimalYear(p, isEnd) {{
 
 const CT_DATA = DATA.char_timeline || {{ figures: [], births: {{}}, events: [], path: '' }};
 let ctSelected = new Set(CT_DATA.figures || []);
-let ctZoom = 'overview';
-let ctYear = 2026;
-let ctMonth = '2026-05';
-let ctDay = '2026-05-14';
+let ctZoom = 'overview'; // overview | year | month | day
+let ctYear = 2717;
+let ctMonth = '2717-05';
+let ctDay = '2717-05-14';
+let ctActiveEvent = null;
 
+// Automatisch sinnvolle Startwerte aus den vorhandenen Events ermitteln
 (function initCtDefaults() {{
   const years = new Set(), months = new Set(), days = new Set(), timedDays = new Set();
   (CT_DATA.events || []).forEach(ev => {{
@@ -1101,7 +1548,7 @@ function ctSetZoom(z) {{
 function renderCharTimeline() {{
   const root = document.getElementById('ct-root');
   if (!CT_DATA.events.length) {{
-    root.innerHTML = '<div class="reader"><p class="muted">Noch keine <code>Zeitleiste_Figuren.md</code> im Ordner <code>03_Bibel/</code> gefunden. Vorlage liegt unter <code>_PROFILE_VORLAGEN/01_roman/Zeitleiste_Figuren.md</code>.</p></div>';
+    root.innerHTML = '<div class="reader"><p class="muted">Noch keine <code>Zeitleiste_Figuren.md</code> im Ordner <code>03_Bibel/</code> gefunden.</p></div>';
     return;
   }}
 
@@ -1150,6 +1597,7 @@ function renderCharTimeline() {{
     return;
   }}
 
+  // Zeitfenster [minVal, maxVal] & Ticks bestimmen
   let minVal = 0, maxVal = 1, ticks = [], toPos = () => null, formatCursor = () => '', cursorYear = () => ctYear;
 
   if (ctZoom === 'overview') {{
@@ -1213,6 +1661,7 @@ function renderCharTimeline() {{
     formatCursor = (pct) => `Tag ${{Math.max(1, Math.min(31, Math.floor((pct / 100) * daysInMonth) + 1))}}.${{String(mm).padStart(2,'0')}}.${{yy}}`;
     cursorYear = () => yy;
   }} else {{
+    // day: 00:00 - 24:00
     const [yy, mm, dd] = ctDay.split('-').map(x => parseInt(x, 10));
     for (let h = 0; h <= 24; h += 2) ticks.push({{ pct: (h / 24) * 100, label: `${{String(h).padStart(2,'0')}}:00` }});
     toPos = (ev) => {{
@@ -1328,10 +1777,277 @@ function renderCharTimeline() {{
   }}
 }}
 
+/* ---------- STIMMEN & DIALOGE (Split-Screen Voice-Auditor + TTS-Export) ---------- */
+const VOICE_PALETTE = ['#6ea8fe', '#20c997', '#fab005', '#e64980', '#9775fa', '#fd7e14', '#3bc9db', '#94d82d'];
+const VOICE_UNITS = (DATA.units || []).map((u, idx) => ({{ u, idx }})).filter(x => x.u.dialogs && x.u.dialogs.entries && x.u.dialogs.entries.length);
+const VOICE_ALL_SPEAKERS = [...new Set(VOICE_UNITS.flatMap(x => x.u.dialogs.entries.map(e => e.speaker)))];
+const VOICE_SPEAKER_COLORS = {{}};
+VOICE_ALL_SPEAKERS.forEach((sp, i) => {{ VOICE_SPEAKER_COLORS[sp] = VOICE_PALETTE[i % VOICE_PALETTE.length]; }});
+
+let voiceSelectedSpeakers = new Set(VOICE_ALL_SPEAKERS);
+let voiceChapterFilter = 'all';
+let voiceShowThoughts = false;
+let voiceShowInterjections = false;
+let voiceActiveEntryKey = null;
+let voiceRightUnitIdx = VOICE_UNITS.length ? VOICE_UNITS[0].idx : (DATA.units.length ? 0 : -1);
+
+function voiceCountWords(s) {{
+  const m = String(s || '').match(/[\w\u00C0-\u024F-]+/g);
+  return m ? m.length : 0;
+}}
+
+function voiceToggleSpeaker(idx) {{
+  const sp = VOICE_ALL_SPEAKERS[idx];
+  if (voiceSelectedSpeakers.has(sp)) voiceSelectedSpeakers.delete(sp);
+  else voiceSelectedSpeakers.add(sp);
+  renderVoices();
+}}
+
+function voiceAllSpeakers(on) {{
+  voiceSelectedSpeakers = new Set(on ? VOICE_ALL_SPEAKERS : []);
+  renderVoices();
+}}
+
+function getFilteredVoiceRows() {{
+  const rows = [];
+  VOICE_UNITS.forEach(({{ u, idx }}) => {{
+    if (voiceChapterFilter !== 'all' && u.code !== voiceChapterFilter) return;
+    const spMeta = (u.dialogs && u.dialogs.speakers) ? u.dialogs.speakers : {{}};
+    (u.dialogs.entries || []).forEach((e, eIdx) => {{
+      const isThought = (e.kind === 'gedanke' || e.kind === 'erzaehler');
+      if (isThought && !voiceShowThoughts) return;
+      const isSelected = voiceSelectedSpeakers.has(e.speaker);
+      if (!isSelected && !voiceShowInterjections) return;
+      rows.push({{
+        key: `${{idx}}:${{eIdx}}`,
+        unitIdx: idx,
+        chapter: u.code,
+        chapterTitle: u.title,
+        entry: e,
+        isSelected,
+        isThought,
+        voiceHint: (spMeta[e.speaker] && spMeta[e.speaker].voice_hint) ? spMeta[e.speaker].voice_hint : ''
+      }});
+    }});
+  }});
+  return rows;
+}}
+
+function voiceSelectRow(key, unitIdx, para, textSample) {{
+  voiceActiveEntryKey = key;
+  const needRightRender = (voiceRightUnitIdx !== unitIdx);
+  voiceRightUnitIdx = unitIdx;
+  if (needRightRender) {{
+    renderVoiceRightPane();
+  }}
+  document.querySelectorAll('.voice-item').forEach(el => {{
+    el.classList.toggle('active', el.dataset.vkey === key);
+  }});
+  const rightBody = document.getElementById('voice-right-body');
+  if (!rightBody) return;
+  rightBody.querySelectorAll('.voice-para-hl').forEach(el => el.classList.remove('voice-para-hl'));
+  let target = para > 0 ? rightBody.querySelector(`p[data-para="${{para}}"]`) : null;
+  if (!target && textSample) {{
+    const needle = textSample.slice(0, 26).toLowerCase();
+    target = [...rightBody.querySelectorAll('p')].find(p => (p.textContent || '').toLowerCase().includes(needle)) || null;
+  }}
+  if (target) {{
+    target.classList.add('voice-para-hl');
+    target.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+  }}
+}}
+
+function renderVoiceRightPane() {{
+  const headEl = document.getElementById('voice-right-head');
+  const bodyEl = document.getElementById('voice-right-body');
+  if (!headEl || !bodyEl) return;
+  if (voiceRightUnitIdx < 0 || !DATA.units[voiceRightUnitIdx]) {{
+    headEl.innerHTML = '<strong>📖 Romantext</strong>';
+    bodyEl.innerHTML = '<p class="muted">Noch kein Kapiteltext vorhanden.</p>';
+    return;
+  }}
+  const u = DATA.units[voiceRightUnitIdx];
+  const dlg = u.dialogs || {{}};
+  let syncTag = '';
+  if (dlg.status === 'synced') {{
+    syncTag = `<span class="voice-sync-pill synced" title="text.md: ${{esc(dlg.text_mtime)}} | 02_dialoge.json: ${{esc(dlg.dialog_mtime)}}">🟢 Synchron</span>`;
+  }} else if (dlg.status === 'stale') {{
+    syncTag = `<span class="voice-sync-pill stale" title="text.md: ${{esc(dlg.text_mtime)}} ist neuer als 02_dialoge.json: ${{esc(dlg.dialog_mtime)}}">🟠 Dialoge veraltet</span>`;
+  }} else if (dlg.status === 'heuristic') {{
+    syncTag = `<span class="voice-sync-pill heuristic">🟡 Heuristik (ungeprüft)</span>`;
+  }}
+  headEl.innerHTML = `
+    <div>
+      <span class="muted" style="font-size:0.78rem;">${{esc(DATA.config.title || 'Roman')}}</span><br>
+      <span class="code">${{esc(u.code)}}</span> <strong>${{esc(u.title)}}</strong>
+    </div>
+    <div style="display:flex;gap:0.4rem;align-items:center;">
+      ${{syncTag}}
+      <button class="btn" style="padding:0.25rem 0.6rem;font-size:0.78rem;" onclick="openUnitInReader(${{voiceRightUnitIdx}})">🔍 Stil-Lupe</button>
+    </div>`;
+  bodyEl.innerHTML = `<div class="prose-view">${{u.prose_html}}</div>`;
+}}
+
+function exportVoiceTTS() {{
+  const rows = getFilteredVoiceRows().filter(r => r.isSelected);
+  if (!rows.length) {{
+    alert('Keine Dialogzeilen im aktuellen Filter zum Exportieren.');
+    return;
+  }}
+  const payload = {{
+    book_title: DATA.config.title || 'Book',
+    exported_at: new Date().toISOString(),
+    filter: {{
+      chapters: voiceChapterFilter,
+      speakers: [...voiceSelectedSpeakers],
+      include_thoughts: voiceShowThoughts
+    }},
+    lines: rows.map(r => ({{
+      chapter: r.chapter,
+      id: r.entry.id,
+      speaker: r.entry.speaker,
+      voice_hint: r.voiceHint,
+      kind: r.entry.kind,
+      direction: r.entry.direction,
+      text: r.entry.text
+    }}))
+  }};
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {{ type: 'application/json;charset=utf-8' }});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'tts_skript.json';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}}
+
+let voiceRenderedRows = [];
+function voiceSelectByIdx(i) {{
+  const r = voiceRenderedRows[i];
+  if (!r) return;
+  voiceSelectRow(r.key, r.unitIdx, r.entry.para || 0, r.entry.text.slice(0, 32));
+}}
+
+function renderVoices() {{
+  const root = document.getElementById('voices-root');
+  if (!root) return;
+  if (!VOICE_UNITS.length) {{
+    root.innerHTML = `<div class="reader">
+      <h2>🎙️ Stimmen &amp; Dialoge</h2>
+      <p class="muted">Noch keine Dialogzeilen in den Manuskript-Kapiteln gefunden. Sobald ein Kapitel Text enthält (oder eine <code>02_dialoge.json</code> beim <code>kanon-sync</code> erstellt wurde), erscheinen hier alle Figuren-Stimmen im Split-Screen.</p>
+    </div>`;
+    return;
+  }}
+
+  const rows = getFilteredVoiceRows();
+  const chipsHtml = `
+    <div class="chip-bar">
+      <strong style="font-size:0.84rem;margin-right:0.3rem;">Stimmen:</strong>
+      <button class="chip-action" onclick="voiceAllSpeakers(true)">Alle</button>
+      <button class="chip-action" onclick="voiceAllSpeakers(false)">Keine</button>
+      ${{VOICE_ALL_SPEAKERS.map((sp, i) => {{
+        const col = VOICE_SPEAKER_COLORS[sp];
+        const on = voiceSelectedSpeakers.has(sp);
+        const st = on ? `background:${{col}};border-color:${{col}};color:#0f1115;font-weight:700;` : '';
+        return `<button class="chip ${{on ? 'on' : ''}}" style="${{st}}" onclick="voiceToggleSpeaker(${{i}})">${{esc(sp)}}</button>`;
+      }}).join('')}}
+    </div>`;
+
+  const syncBarHtml = `<div class="voice-sync-bar">${{VOICE_UNITS.map(({{ u }}) => {{
+    const d = u.dialogs;
+    if (d.status === 'synced') {{
+      return `<span class="voice-sync-pill synced">🟢 ${{esc(u.code)}} synchron · text.md: ${{esc(d.text_mtime)}} · dialoge: ${{esc(d.dialog_mtime)}}</span>`;
+    }} else if (d.status === 'stale') {{
+      return `<span class="voice-sync-pill stale">🟠 ${{esc(u.code)}} ASYNCHRON – Dialoge nachziehen! (text.md: ${{esc(d.text_mtime)}} &gt; dialoge: ${{esc(d.dialog_mtime)}})</span>`;
+    }}
+    return `<span class="voice-sync-pill heuristic">🟡 ${{esc(u.code)}} Heuristik-Vorschau (noch kein Dialog-Sync · text.md: ${{esc(d.text_mtime)}})</span>`;
+  }}).join('')}}</div>`;
+
+  // Live-Stimm-Metrik je ausgewaehlter Figur
+  const statsBySp = {{}};
+  rows.forEach(r => {{
+    if (!r.isSelected) return;
+    if (!statsBySp[r.entry.speaker]) statsBySp[r.entry.speaker] = {{ count: 0, words: 0, hint: r.voiceHint }};
+    statsBySp[r.entry.speaker].count += 1;
+    statsBySp[r.entry.speaker].words += voiceCountWords(r.entry.text);
+  }});
+  const metricsHtml = Object.keys(statsBySp).length ? `
+    <div class="voice-metrics">
+      ${{Object.entries(statsBySp).map(([sp, st]) => {{
+        const avg = (st.words / Math.max(1, st.count)).toFixed(1);
+        const col = VOICE_SPEAKER_COLORS[sp] || 'var(--accent)';
+        return `<div class="voice-metric-card" title="${{esc(st.hint || 'Stimm-Profil')}}">
+          <span class="tl-dot" style="background:${{col}};"></span>
+          <strong>${{esc(sp)}}</strong>
+          <span>${{st.count}} Beiträge</span>
+          <span class="muted">·</span>
+          <span>Ø <strong>${{avg}}</strong> Wörter/Aussage</span>
+          <span class="muted">(${{st.words}} W.)</span>
+        </div>`;
+      }}).join('')}}
+    </div>` : '';
+
+  const controlsHtml = `
+    <div class="toolbar">
+      <select onchange="voiceChapterFilter=this.value;renderVoices();">
+        <option value="all" ${{voiceChapterFilter === 'all' ? 'selected' : ''}}>Alle Kapitel (${{VOICE_UNITS.length}})</option>
+        ${{VOICE_UNITS.map(({{ u }}) => `<option value="${{esc(u.code)}}" ${{voiceChapterFilter === u.code ? 'selected' : ''}}>${{esc(u.code)}} – ${{esc(u.title)}}</option>`).join('')}}
+      </select>
+      <label class="muted" style="font-size:0.84rem;cursor:pointer;">
+        <input type="checkbox" ${{voiceShowThoughts ? 'checked' : ''}} onchange="voiceShowThoughts=this.checked;renderVoices();"> 💭 Gedanken / Monologe
+      </label>
+      <label class="muted" style="font-size:0.84rem;cursor:pointer;">
+        <input type="checkbox" ${{voiceShowInterjections ? 'checked' : ''}} onchange="voiceShowInterjections=this.checked;renderVoices();"> 👥 Zwischenrufe anderer grau einblenden
+      </label>
+      <button class="btn" style="margin-left:auto;" onclick="exportVoiceTTS()">🎙️ TTS-Skript exportieren (JSON)</button>
+    </div>`;
+
+  voiceRenderedRows = rows;
+  const listHtml = rows.length ? rows.map((r, rIdx) => {{
+    const col = VOICE_SPEAKER_COLORS[r.entry.speaker] || 'var(--accent)';
+    const cls = ['voice-item'];
+    if (r.key === voiceActiveEntryKey) cls.push('active');
+    if (!r.isSelected) cls.push('interjection');
+    const kindBadge = r.isThought ? `<span class="tag">💭 ${{esc(r.entry.kind)}}</span>` : '';
+    return `<div class="${{cls.join(' ')}}" style="border-left-color:${{col}};" data-vkey="${{esc(r.key)}}" onclick="voiceSelectByIdx(${{rIdx}})">
+      <div class="voice-item-head">
+        <span class="voice-speaker" style="color:${{col}};">${{esc(r.entry.speaker)}}</span>
+        <span class="muted">${{esc(r.chapter)}} · Abs. ${{r.entry.para || '?'}} ${{kindBadge}}</span>
+      </div>
+      <div>${{r.isThought ? '<em>' + esc(r.entry.text) + '</em>' : '„' + esc(r.entry.text) + '“'}}</div>
+      ${{r.entry.direction ? `<div class="voice-dir">Regie: ${{esc(r.entry.direction)}}</div>` : ''}}
+    </div>`;
+  }}).join('') : '<p class="muted">Keine Aussagen für diese Auswahl – wähle oben mindestens eine Figur aus.</p>';
+
+  root.innerHTML = `
+    ${{syncBarHtml}}
+    ${{chipsHtml}}
+    ${{controlsHtml}}
+    ${{metricsHtml}}
+    <div class="voice-split">
+      <div class="voice-pane">
+        <div class="voice-pane-head">
+          <strong>🎙️ Dialoge &amp; Monologe (${{rows.length}})</strong>
+          <span class="muted" style="font-size:0.78rem;">Klick springt rechts in den Kontext →</span>
+        </div>
+        <div class="voice-pane-body">${{listHtml}}</div>
+      </div>
+      <div class="voice-pane">
+        <div class="voice-pane-head" id="voice-right-head"></div>
+        <div class="voice-pane-body" id="voice-right-body"></div>
+      </div>
+    </div>`;
+
+  renderVoiceRightPane();
+}}
+
 renderCorkboard();
 renderCharTimeline();
 renderMatrix();
 renderTimeline();
+renderVoices();
 renderLoreList();
 selectReaderUnit(0);
 renderDocs();
@@ -1366,10 +2082,11 @@ def main() -> None:
     comp_html = md_to_html(comp_path.read_text(encoding="utf-8", errors="replace")) if comp_path.exists() else "<p>KOMPENDIUM.md nicht gefunden.</p>"
     matrix_data = collect_relationship_matrix()
     char_timeline = collect_character_timeline()
+    chapter_outline = collect_chapter_outline()
 
-    html_out = render_html(cfg, units, lore_items, docs, scans, comp_html, matrix_data, char_timeline)
+    html_out = render_html(cfg, units, lore_items, docs, scans, comp_html, matrix_data, char_timeline, chapter_outline)
     OUTPUT_FILE.write_text(html_out, encoding="utf-8")
-    print(f"[STUDIO] Aktualisiert: {OUTPUT_FILE.relative_to(PROJECT_ROOT)} ({len(units)} Einheiten, {len(lore_items)} Register-Eintraege)")
+    print(f"[STUDIO] Aktualisiert: {OUTPUT_FILE.relative_to(PROJECT_ROOT)} ({len(units)} Einheiten, {len(lore_items)} Register-Eintraege, {len(matrix_data['rows'])}x{len(matrix_data['headers'])} Matrix, {len(chapter_outline['chapters'])} Faden-Kapitel)")
 
 
 if __name__ == "__main__":
